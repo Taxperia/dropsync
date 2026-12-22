@@ -8,17 +8,16 @@ const path = require("node:path");
 const { once } = require("node:events");
 const { DiscoveryService } = require("./src/discovery");
 const {
-  createPairingEnvelope,
   createPairingSession,
   fingerprint,
-  openPairingEnvelope,
   openWithKey,
   publicIdentity,
   sealWithKey,
   timingSafeStringEqual,
   validatePublicIdentity,
-  signObject, verifyObject, pairingProofPayload,
+  signObject, verifyObject,
 } = require("./src/security");
+const { PAIRING_VERSION, PairingExchange, pairingProof } = require("./src/pairing");
 const { Store } = require("./src/store");
 const { resolvePeer, isPrivateIpv4 } = require("./src/peer-address");
 const { listVolumes } = require("./src/storage");
@@ -74,6 +73,7 @@ const pairingAttempts = new Map();
 const authFlows = new Map();
 const lastTransferStatuses = new Map();
 let pendingIncomingIds = new Set();
+const REQUEST_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 let pairingSession = null;
 let serverPort = PORT;
 
@@ -137,7 +137,10 @@ const discovery = new DiscoveryService({
 const transfers = new TransferManager({
   store,
   discovery,
-  onEvent: (type, data) => broadcast(type, data),
+  onEvent: (type, data) => {
+    broadcast(type, data);
+    if (type === "transfer" && data.direction === "send" && data.status === "completed") setImmediate(releaseStagedFile, data.stagedFileId);
+  },
 });
 
 function publicDevice(device) {
@@ -248,6 +251,13 @@ function requireLocal(req) {
   }
 }
 
+// The desktop app shares a random key with its own window only, so other programs and
+// accounts on this computer cannot use the API. Browser mode has no such channel.
+function requireDesktopWindow(req) {
+  const key = globalThis.dropSyncWindowKey;
+  if (key && !timingSafeStringEqual(req.headers["x-dropsync-window"] || "", key)) throw Object.assign(new Error("Open DropSync from the desktop app"), { statusCode: 403 });
+}
+
 function requireCsrf(req) {
   if (!timingSafeStringEqual(req.headers["x-dropsync-csrf"] || "", CSRF_TOKEN)) {
     const error = new Error("Invalid request token");
@@ -336,62 +346,88 @@ async function pairWithDevice(deviceId, code) {
   const device = discovery.get(deviceId);
   if (!device) throw new Error("Device is no longer online");
   if (!/^\d{6}$/.test(String(code))) throw new Error("Enter the six-digit pairing code");
-  const payload = {
-    code: String(code),
-    identity: publicIdentity(store.identity),
-    name: store.settings.deviceName,
-    deviceType: DEVICE_TYPE,
-    timestamp: Date.now(),
-    port: serverPort,
-  };
-  payload.proof = signObject(pairingProofPayload(payload), store.identity.signingPrivateKey);
-  const { envelope, key, requestId } = createPairingEnvelope(device.exchangePublicKey, payload);
-  const response = await postJson({ host: device.address, port: device.port, path: "/peer/pair", body: envelope });
-  const remote = openWithKey(key, requestId, response);
-  if (!validatePublicIdentity(remote.identity) || remote.identity.deviceId !== device.deviceId) throw new Error("Peer identity changed during pairing");
-  if (remote.identity.signingPublicKey !== device.signingPublicKey || remote.identity.exchangePublicKey !== device.exchangePublicKey) {
-    throw new Error("Peer key mismatch detected");
+  const requestId = crypto.randomUUID();
+  const identity = publicIdentity(store.identity);
+  const exchange = new PairingExchange({ role: "initiator", code: String(code), requestId, initiator: identity, responder: device });
+  const send = (step, body) => postJson({ host: device.address, port: device.port, path: `/peer/pair/${step}`, body: { version: PAIRING_VERSION, requestId, ...body } });
+  let answer;
+  try { answer = await send("start", { identity, share: exchange.share.toString("base64url") }); }
+  catch (error) {
+    if (error.message === "Unknown peer endpoint") throw new Error("The other device uses an older DropSync version. Update both devices, then pair again.");
+    throw error;
   }
-  const trusted = store.trustDevice({ ...remote.identity, name: remote.name, deviceType: device.deviceType });
+  const keys = exchange.finish(Buffer.from(String(answer.share || ""), "base64url"));
+  if (!timingSafeStringEqual(answer.confirmation || "", keys.confirmation.toString("base64url"))) throw new Error("Pairing code is invalid");
+  const payload = { name: store.settings.deviceName, deviceType: DEVICE_TYPE, port: serverPort };
+  payload.proof = signObject(pairingProof("initiator", keys.session, identity, payload), store.identity.signingPrivateKey);
+  const remote = openWithKey(keys.responderKey, requestId, await send("finish", sealWithKey(keys.initiatorKey, requestId, payload)));
+  const remoteIdentity = publicIdentity({ ...device });
+  if (!validPairingDetails(remote) || !verifyObject(pairingProof("responder", keys.session, remoteIdentity, remote), remote.proof, device.signingPublicKey)) throw new Error("Peer identity could not be verified during pairing");
+  const trusted = store.trustDevice({ ...remoteIdentity, name: remote.name, deviceType: device.deviceType });
   store.rememberPeer(`${device.address}:${device.port}`);
   discovery.markTrust(deviceId);
   broadcast("devices", discovery.list().map(publicDevice));
   return trusted;
 }
 
-async function handlePeerPair(req, res) {
+function validPairingDetails(payload) {
+  return typeof payload?.name === "string" && Boolean(payload.name.trim()) && payload.name.length <= 48 && typeof payload.deviceType === "string" && payload.deviceType.length <= 32
+    && Number.isInteger(payload.port) && payload.port >= 1 && payload.port <= 65535;
+}
+
+async function handlePairStart(req, res) {
   if (!rateLimitPairing(req.socket.remoteAddress || "unknown")) return jsonResponse(res, 429, { error: "Too many pairing attempts" });
-  const envelope = await readJsonBody(req, 48 * 1024);
-  let opened;
-  try { opened = openPairingEnvelope(store.identity.exchangePrivateKey, envelope); } catch { return jsonResponse(res, 400, { error: "Invalid encrypted pairing request" }); }
-  const payload = opened.payload;
+  const { version, requestId, identity, share } = await readJsonBody(req, 16 * 1024);
+  if (version !== PAIRING_VERSION || !REQUEST_ID.test(requestId || "") || !validatePublicIdentity(identity)) return jsonResponse(res, 400, { error: "Invalid pairing request" });
+  if (!store.peerAllowed(identity.deviceId)) return jsonResponse(res, 403, { error: "Device is not allowed by organization policy" });
+  const pinned = store.getTrustedDevice(identity.deviceId);
+  if (pinned && (pinned.signingPublicKey !== identity.signingPublicKey || pinned.exchangePublicKey !== identity.exchangePublicKey)) return jsonResponse(res, 409, { error: "Pinned identity changed. Remove trust and verify the fingerprint before pairing again." });
   if (!pairingSession || pairingSession.expiresAt < Date.now()) return jsonResponse(res, 409, { error: "No active pairing session" });
-  pairingSession.attempts = (pairingSession.attempts || 0) + 1;
-  if (pairingSession.attempts > 5 || !timingSafeStringEqual(payload.code || "", pairingSession.code)) {
-    if (pairingSession.attempts > 5) pairingSession = null;
-    return jsonResponse(res, 401, { error: "Pairing code is invalid" });
-  }
-  if (!validatePublicIdentity(payload.identity) || typeof payload.name !== "string" || !payload.name.trim() || payload.name.length > 48 || !Number.isFinite(payload.timestamp) || Math.abs(Date.now() - payload.timestamp) > 2 * 60 * 1000
-    || !verifyObject(pairingProofPayload(payload), payload.proof, payload.identity.signingPublicKey)) {
-    return jsonResponse(res, 400, { error: "Invalid peer identity" });
-  }
-  if (!store.peerAllowed(payload.identity.deviceId)) return jsonResponse(res, 403, { error: "Device is not allowed by organization policy" });
-  if (payload.port !== undefined && (!Number.isInteger(payload.port) || payload.port < 1 || payload.port > 65535)) return jsonResponse(res, 400, { error: "Invalid peer port" });
-  const pinned = store.getTrustedDevice(payload.identity.deviceId);
-  if (pinned && (pinned.signingPublicKey !== payload.identity.signingPublicKey || pinned.exchangePublicKey !== payload.identity.exchangePublicKey)) return jsonResponse(res, 409, { error: "Pinned identity changed. Remove trust and verify the fingerprint before pairing again." });
-  store.trustDevice({ ...payload.identity, name: payload.name, deviceType: discovery.get(payload.identity.deviceId)?.deviceType || payload.deviceType });
-  const address = String(req.socket.remoteAddress || "").replace(/^::ffff:/, "");
-  const port = payload.port || discovery.get(payload.identity.deviceId)?.port || 47821;
-  if (isPrivateIpv4(address)) { store.rememberPeer(`${address}:${port}`); probePeer({ host: address, port }).catch(() => {}); }
+  // Every start costs one attempt: the confirmation below lets the caller check one guess.
+  pairingSession.attempts += 1;
+  if (pairingSession.attempts > 5) { pairingSession = null; return jsonResponse(res, 401, { error: "Too many pairing attempts. Create a new code." }); }
+  if (pairingSession.pending.has(requestId)) return jsonResponse(res, 409, { error: "Invalid pairing request" });
+  let exchange, keys;
+  try {
+    exchange = new PairingExchange({ role: "responder", code: pairingSession.code, requestId, initiator: identity, responder: publicIdentity(store.identity) });
+    keys = exchange.finish(Buffer.from(String(share || ""), "base64url"));
+  } catch { return jsonResponse(res, 400, { error: "Invalid pairing request" }); }
+  pairingSession.pending.set(requestId, { identity: publicIdentity(identity), keys });
+  jsonResponse(res, 200, { share: exchange.share.toString("base64url"), confirmation: keys.confirmation.toString("base64url") });
+}
+
+async function handlePairFinish(req, res) {
+  const envelope = await readJsonBody(req, 48 * 1024);
+  const pending = pairingSession && pairingSession.expiresAt >= Date.now() && envelope.version === PAIRING_VERSION ? pairingSession.pending.get(envelope.requestId) : null;
+  if (!pending) return jsonResponse(res, 409, { error: "No active pairing session" });
+  pairingSession.pending.delete(envelope.requestId);
+  const { identity, keys } = pending;
+  let payload;
+  try { payload = openWithKey(keys.initiatorKey, envelope.requestId, envelope); } catch { return jsonResponse(res, 401, { error: "Pairing code is invalid" }); }
+  if (!validPairingDetails(payload) || !verifyObject(pairingProof("initiator", keys.session, identity, payload), payload.proof, identity.signingPublicKey)) return jsonResponse(res, 400, { error: "Invalid peer identity" });
   pairingSession = null;
-  discovery.markTrust(payload.identity.deviceId);
-  broadcast("paired", { deviceId: payload.identity.deviceId, name: payload.name });
-  const response = sealWithKey(opened.key, envelope.requestId, {
-    identity: publicIdentity(store.identity),
-    name: store.settings.deviceName,
-    deviceType: DEVICE_TYPE,
-  });
-  jsonResponse(res, 200, response);
+  store.trustDevice({ ...identity, name: payload.name, deviceType: discovery.get(identity.deviceId)?.deviceType || payload.deviceType });
+  const address = String(req.socket.remoteAddress || "").replace(/^::ffff:/, "");
+  if (isPrivateIpv4(address)) { store.rememberPeer(`${address}:${payload.port}`); probePeer({ host: address, port: payload.port }).catch(() => {}); }
+  discovery.markTrust(identity.deviceId);
+  broadcast("paired", { deviceId: identity.deviceId, name: payload.name });
+  const answer = { name: store.settings.deviceName, deviceType: DEVICE_TYPE, port: serverPort };
+  answer.proof = signObject(pairingProof("responder", keys.session, publicIdentity(store.identity), answer), store.identity.signingPrivateKey);
+  jsonResponse(res, 200, sealWithKey(keys.responderKey, envelope.requestId, answer));
+}
+
+async function testDeviceConnection(deviceId) {
+  const device = discovery.get(deviceId);
+  if (!device) throw new Error("Device is no longer online");
+  const samples = [];
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const started = process.hrtime.bigint();
+    const packet = await getJson({ host: device.address, port: device.port, path: "/peer/info" });
+    samples.push(Number(process.hrtime.bigint() - started) / 1e6);
+    if (packet?.data?.signingPublicKey !== device.signingPublicKey || !verifyObject(packet.data, packet.signature, device.signingPublicKey)) throw new Error("Another device answered at this address");
+  }
+  samples.sort((left, right) => left - right);
+  return { deviceId, name: device.name, latencyMs: Math.round(samples[2] * 10) / 10, slowestMs: Math.round(samples[4] * 10) / 10, samples: samples.length };
 }
 
 async function stageFile(req, res) {
@@ -432,6 +468,17 @@ async function stageFile(req, res) {
   }
 }
 
+// A sent file no longer needs its local copy. Copies of failed transfers stay for Retry
+// until the 24-hour cleanup.
+function releaseStagedFile(id) {
+  const staged = stagedFiles.get(id);
+  if (!staged || transfers.list().some((transfer) => transfer.stagedFileId === id && transfer.status !== "completed")) return;
+  try { fs.unlinkSync(staged.path); }
+  catch (error) { if (error.code !== "ENOENT") return; }
+  stagedFiles.delete(id);
+  saveStaging();
+}
+
 function cleanStaging() {
   const cutoff = Date.now() - 24 * 60 * 60 * 1000;
   for (const [id, file] of stagedFiles) {
@@ -460,7 +507,7 @@ function bootstrapPayload() {
     incomingRequests: transfers.approvals.list(),
     desktop: Boolean(process.parentPort),
     security: {
-      protocol: "DropSync transfer/2 (discovery and pairing/1)",
+      protocol: "DropSync transfer/2 (discovery/1, pairing/2)",
       identity: "Ed25519",
       keyAgreement: "X25519 + HKDF-SHA-256",
       encryption: "AES-256-GCM per 256 KiB chunk",
@@ -507,7 +554,9 @@ async function route(req, res) {
     const peerAddress = String(req.socket.remoteAddress || "").replace(/^::ffff:/, "");
     if (peerAddress !== "::1" && !isPrivateIpv4(peerAddress)) return jsonResponse(res, 403, { error: "Only private LAN or Tailscale peers are allowed" });
     if (req.method === "GET" && url.pathname === "/peer/info") return jsonResponse(res, 200, discovery.createAnnouncement());
-    if (req.method === "POST" && url.pathname === "/peer/pair") return handlePeerPair(req, res);
+    if (req.method === "POST" && url.pathname === "/peer/pair/start") return handlePairStart(req, res);
+    if (req.method === "POST" && url.pathname === "/peer/pair/finish") return handlePairFinish(req, res);
+    if (req.method === "POST" && url.pathname === "/peer/pair") return jsonResponse(res, 426, { error: "Update DropSync on both devices, then pair again" });
     if (req.method === "POST" && url.pathname === "/peer/transfers") return transfers.receive(req, res);
     if (req.method === "POST" && url.pathname === "/peer/transfers/prepare") return transfers.prepareIncoming(req, res);
     return jsonResponse(res, 404, { error: "Unknown peer endpoint" });
@@ -526,6 +575,7 @@ async function route(req, res) {
   if (url.pathname === "/healthz") return jsonResponse(res, 200, { ok: true, deviceId: store.identity.deviceId });
 
   if (url.pathname.startsWith("/api/")) {
+    requireDesktopWindow(req);
     if (!["GET", "HEAD"].includes(req.method)) requireCsrf(req);
     if (req.method === "POST" && url.pathname === "/api/auth/flow") {
       for (const [key, expires] of authFlows) if (expires < Date.now()) authFlows.delete(key);
@@ -592,6 +642,11 @@ async function route(req, res) {
       store.rememberPeer(address);
       return jsonResponse(res, 200, { device: publicDevice(device) });
     }
+    const testMatch = url.pathname.match(/^\/api\/devices\/([a-f0-9]{32})\/test$/);
+    if (req.method === "POST" && testMatch) {
+      try { return jsonResponse(res, 200, await testDeviceConnection(testMatch[1])); }
+      catch (error) { return jsonResponse(res, 502, { error: error.message }); }
+    }
     if (req.method === "GET" && url.pathname === "/api/transfers") return jsonResponse(res, 200, { transfers: transfers.list() });
     if (req.method === "DELETE" && url.pathname === "/api/transfers") {
       const status = url.searchParams.get("status");
@@ -612,7 +667,7 @@ async function route(req, res) {
       return;
     }
     if (req.method === "POST" && url.pathname === "/api/pairing/session") {
-      pairingSession = { ...createPairingSession(), attempts: 0 };
+      pairingSession = { ...createPairingSession(), attempts: 0, pending: new Map() };
       return jsonResponse(res, 200, { code: pairingSession.code, expiresAt: pairingSession.expiresAt, self: selfInfo() });
     }
     if (req.method === "PUT" && url.pathname === "/api/settings") {
@@ -628,7 +683,9 @@ async function route(req, res) {
     }
     if (req.method === "POST" && url.pathname === "/api/pair") {
       const body = await readJsonBody(req);
-      const trusted = await pairWithDevice(body.deviceId, body.code);
+      let trusted;
+      try { trusted = await pairWithDevice(body.deviceId, body.code); }
+      catch (error) { return jsonResponse(res, 400, { error: String(error.message).slice(0, 200) }); }
       return jsonResponse(res, 200, { trusted: { deviceId: trusted.deviceId, name: trusted.name, fingerprint: trusted.fingerprint } });
     }
     const trustedMatch = url.pathname.match(/^\/api\/trusted\/([a-f0-9]{32})$/i);

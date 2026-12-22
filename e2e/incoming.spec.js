@@ -38,6 +38,7 @@ test("incoming approval can be closed, reopened, accepted and disabled in settin
   await expect(page.locator("#ov-incoming")).toBeHidden();
   expect(accepted).toBe(true);
   await page.evaluate(() => openModal("settings"));
+  await page.locator("#settingsNav [data-cat='security']").click();
   const toggle = page.getByRole("switch", { name: "Ask before receiving files" });
   await expect(toggle).toHaveAttribute("aria-checked", "true");
   await Promise.all([page.waitForResponse((response) => response.url().endsWith("/api/settings") && response.request().method() === "PUT"), toggle.click()]);
@@ -45,6 +46,7 @@ test("incoming approval can be closed, reopened, accepted and disabled in settin
   await page.reload();
   if (await page.locator("#continueLocal").isVisible()) await page.locator("#continueLocal").click();
   await page.evaluate(() => openModal("settings"));
+  await page.locator("#settingsNav [data-cat='security']").click();
   await expect(toggle).toHaveAttribute("aria-checked", "false");
   await Promise.all([page.waitForResponse((response) => response.url().endsWith("/api/settings") && response.request().method() === "PUT"), toggle.click()]);
   expect(requireIncomingApproval).toBe(true);

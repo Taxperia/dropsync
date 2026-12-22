@@ -5,14 +5,10 @@ const crypto = require("node:crypto");
 const test = require("node:test");
 const {
   createIdentity,
-  createPairingEnvelope,
   decryptChunk,
   deriveTransferKey,
   encryptChunk,
-  openPairingEnvelope,
-  openWithKey,
   publicIdentity,
-  sealWithKey,
   signObject,
   validatePublicIdentity,
   verifyObject,
@@ -26,19 +22,6 @@ test("device identities are self-authenticating and signatures reject tampering"
   const signature = signObject(message, identity.signingPrivateKey);
   assert.equal(verifyObject(message, signature, identity.signingPublicKey), true);
   assert.equal(verifyObject({ ...message, deviceId: "0".repeat(32) }, signature, identity.signingPublicKey), false);
-});
-
-test("pairing requests and responses are encrypted to the target device", () => {
-  const target = createIdentity();
-  const request = createPairingEnvelope(target.exchangePublicKey, { code: "123456", name: "Sender" });
-  const opened = openPairingEnvelope(target.exchangePrivateKey, request.envelope);
-  assert.deepEqual(opened.payload, { code: "123456", name: "Sender" });
-  const response = sealWithKey(opened.key, request.requestId, { accepted: true });
-  assert.deepEqual(openWithKey(request.key, request.requestId, response), { accepted: true });
-  const tampered = Buffer.from(response.ciphertext, "base64url");
-  tampered[0] ^= 1;
-  response.ciphertext = tampered.toString("base64url");
-  assert.throws(() => openWithKey(request.key, request.requestId, response));
 });
 
 test("each transfer chunk is authenticated independently", () => {

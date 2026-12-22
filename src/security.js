@@ -126,29 +126,10 @@ function deriveTransferKey(privateKey, remotePublicPem, salt, transferId) {
   ));
 }
 
-function createPairingEnvelope(remoteExchangePublicKey, payload) {
-  const requestId = crypto.randomUUID();
-  const ephemeral = createEphemeralExchange();
-  const salt = crypto.randomBytes(32);
-  const key = deriveTransferKey(ephemeral.privateKey, remoteExchangePublicKey, salt, `pairing:${requestId}`);
-  const sealed = sealWithKey(key, requestId, payload);
-  return {
-    requestId,
-    key,
-    envelope: {
-      version: PROTOCOL_VERSION,
-      requestId,
-      ephemeralPublicKey: ephemeral.publicKey,
-      salt: salt.toString("base64url"),
-      ...sealed,
-    },
-  };
-}
-
 function sealWithKey(key, requestId, payload) {
   const nonce = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv("aes-256-gcm", key, nonce, { authTagLength: 16 });
-  cipher.setAAD(Buffer.from(`DropSync pairing v1\0${requestId}`));
+  cipher.setAAD(Buffer.from(`DropSync pairing v2\0${requestId}`));
   const ciphertext = Buffer.concat([cipher.update(JSON.stringify(payload), "utf8"), cipher.final()]);
   return {
     nonce: nonce.toString("base64url"),
@@ -163,21 +144,9 @@ function openWithKey(key, requestId, sealed) {
   const tag = Buffer.from(sealed?.tag || "", "base64url");
   if (nonce.length !== 12 || tag.length !== 16 || ciphertext.length > 32 * 1024) throw new Error("Invalid pairing envelope");
   const decipher = crypto.createDecipheriv("aes-256-gcm", key, nonce, { authTagLength: 16 });
-  decipher.setAAD(Buffer.from(`DropSync pairing v1\0${requestId}`));
+  decipher.setAAD(Buffer.from(`DropSync pairing v2\0${requestId}`));
   decipher.setAuthTag(tag);
   return JSON.parse(Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8"));
-}
-
-function openPairingEnvelope(exchangePrivateKey, envelope) {
-  if (envelope?.version !== PROTOCOL_VERSION || typeof envelope.requestId !== "string") throw new Error("Unsupported pairing envelope");
-  const salt = Buffer.from(envelope.salt || "", "base64url");
-  if (salt.length !== 32) throw new Error("Invalid pairing salt");
-  const key = deriveTransferKey(exchangePrivateKey, envelope.ephemeralPublicKey, salt, `pairing:${envelope.requestId}`);
-  return { key, payload: openWithKey(key, envelope.requestId, envelope) };
-}
-
-function pairingProofPayload(payload) {
-  return { code: payload.code, identity: payload.identity, name: payload.name, deviceType: payload.deviceType || "desktop", timestamp: payload.timestamp, ...(payload.port === undefined ? {} : { port: payload.port }) };
 }
 
 function sealFileInfo(key, transferId, info) {
@@ -244,17 +213,14 @@ module.exports = {
   PROTOCOL_VERSION,
   createEphemeralExchange,
   createIdentity,
-  createPairingEnvelope,
   createPairingSession,
   decryptChunk,
   deriveTransferKey,
   encryptChunk,
   fingerprint,
-  openPairingEnvelope,
   openFileInfo,
   sealFileInfo,
   transferReceipt,
-  pairingProofPayload,
   openWithKey,
   publicIdentity,
   sealWithKey,

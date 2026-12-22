@@ -55,7 +55,7 @@ import javax.crypto.Mac;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
-/** Native, dependency-light DropSync/1 discovery and pairing peer for Android. */
+/** Native, dependency-light DropSync discovery/1 and pairing/2 peer for Android. */
 final class AndroidPeerService {
     interface Listener { void onDevicesChanged(); }
 
@@ -171,6 +171,7 @@ final class AndroidPeerService {
             if ("/api/pairing/session".equals(path) && "POST".equals(method)) return createPairingSession().toString();
             if ("/api/pair".equals(path) && "POST".equals(method)) return pair(input.getString("deviceId"), input.getString("code")).toString();
             if ("/api/devices/manual".equals(path) && "POST".equals(method)) return manualPeer(input.optString("address")).toString();
+            if (path.matches("/api/devices/[a-f0-9]{32}/test") && "POST".equals(method)) return testConnection(path.substring("/api/devices/".length(), path.length() - "/test".length())).toString();
             if ("/api/settings".equals(path) && "PUT".equals(method)) return updateSettings(input).toString();
             if ("/api/transfers".equals(path) && "GET".equals(method)) return new JSONObject().put("transfers", allTransfers()).toString();
             if ("/api/incoming".equals(path) && "GET".equals(method)) return new JSONObject().put("requests", receiver.requests()).toString();
@@ -237,7 +238,7 @@ final class AndroidPeerService {
                         .put("revision", importRevision.get()).put("pending", importRevision.get() > acknowledgedImport)
                         .put("error", importError == null ? JSONObject.NULL : importError))
                 .put("security", new JSONObject()
-                        .put("protocol", "DropSync transfer/2 (discovery and pairing/1)")
+                        .put("protocol", "DropSync transfer/2 (discovery/1, pairing/2)")
                         .put("identity", "Ed25519")
                         .put("keyAgreement", "X25519 + HKDF-SHA-256")
                         .put("encryption", "AES-256-GCM per 256 KiB chunk"))
@@ -544,28 +545,57 @@ final class AndroidPeerService {
         Peer peer = discovered.get(id);
         if (peer == null) throw new Exception("Device is no longer online");
         String requestId = UUID.randomUUID().toString();
-        X25519PrivateKeyParameters ephemeral = new X25519PrivateKeyParameters(random);
-        byte[] salt = randomBytes(32);
-        byte[] secret = new byte[32];
-        ephemeral.generateSecret(new X25519PublicKeyParameters(rawPublic(peer.exchangePublicKey, X25519_SPKI_PREFIX), 0), secret, 0);
-        byte[] key = hkdf(secret, salt, ("DropSync transfer v1\0pairing:" + requestId).getBytes(StandardCharsets.UTF_8), 32);
-        JSONObject payload = new JSONObject().put("code", code).put("identity", publicIdentity())
-                .put("name", getDeviceName()).put("deviceType", ownDeviceType()).put("timestamp", System.currentTimeMillis()).put("port", PEER_PORT);
-        payload.put("proof", sign(ProtocolJson.canonical(pairingProof(payload)).getBytes(StandardCharsets.UTF_8)));
-        JSONObject sealed = seal(key, requestId, payload);
-        JSONObject envelope = new JSONObject().put("version", 1).put("requestId", requestId)
-                .put("ephemeralPublicKey", pem("PUBLIC KEY", concat(X25519_SPKI_PREFIX, ephemeral.generatePublicKey().getEncoded())))
-                .put("salt", base64Url(salt));
-        copyJson(sealed, envelope);
-        JSONObject response = httpJson(peer.address, peer.port, "POST", "/peer/pair", envelope);
-        JSONObject opened = open(key, requestId, response);
-        JSONObject identity = opened.getJSONObject("identity");
-        if (!validateIdentity(identity) || !id.equals(identity.getString("deviceId"))) throw new Exception("Peer identity changed during pairing");
-        if (!peer.signingPublicKey.equals(identity.getString("signingPublicKey")) || !peer.exchangePublicKey.equals(identity.getString("exchangePublicKey"))) throw new Exception("Peer key mismatch detected");
-        Peer saved = Peer.fromIdentity(identity, opened.optString("name", peer.name), peer.address, peer.port, peer.capabilities, peer.deviceType);
+        PairingExchange exchange = new PairingExchange(true, code, requestId, PairingExchange.identity(deviceId, signingPublicPem, exchangePublicPem),
+                PairingExchange.identity(peer.deviceId, peer.signingPublicKey, peer.exchangePublicKey), randomBytes(32));
+        JSONObject answer;
+        try {
+            answer = httpJson(peer.address, peer.port, "POST", "/peer/pair/start", new JSONObject().put("version", PairingExchange.VERSION).put("requestId", requestId)
+                    .put("identity", publicIdentity()).put("share", base64Url(exchange.share)));
+        } catch (Exception error) {
+            if ("Unknown peer endpoint".equals(error.getMessage())) throw new Exception("The other device uses an older DropSync version. Update both devices, then pair again.");
+            throw error;
+        }
+        PairingExchange.Keys keys = exchange.finish(base64UrlDecode(answer.getString("share")));
+        if (!constantTimeEquals(base64Url(keys.confirmation), answer.optString("confirmation"))) throw new Exception("Pairing code is invalid");
+        JSONObject payload = pairingDetails();
+        payload.put("proof", sign(pairingProof("initiator", keys, publicIdentity(), payload)));
+        JSONObject envelope = new JSONObject().put("version", PairingExchange.VERSION).put("requestId", requestId);
+        copyJson(seal(keys.initiatorKey, requestId, payload), envelope);
+        JSONObject opened = open(keys.responderKey, requestId, httpJson(peer.address, peer.port, "POST", "/peer/pair/finish", envelope));
+        JSONObject identity = peer.identityJson();
+        if (!validPairingDetails(opened) || !verify(pairingProof("responder", keys, identity, opened), opened.optString("proof"), peer.signingPublicKey)) throw new Exception("Peer identity could not be verified during pairing");
+        Peer saved = Peer.fromIdentity(identity, opened.getString("name"), peer.address, peer.port, peer.capabilities, peer.deviceType);
         trusted.put(id, saved); saveTrusted(); notifyDevices();
         configuration.rememberPeer(peer.address + ":" + peer.port);
         return new JSONObject().put("trusted", saved.trustedJson());
+    }
+
+    private JSONObject pairingDetails() throws Exception {
+        return new JSONObject().put("name", getDeviceName()).put("deviceType", ownDeviceType()).put("port", PEER_PORT);
+    }
+
+    private static boolean validPairingDetails(JSONObject payload) throws Exception {
+        String name = payload.optString("name");
+        Object port = payload.opt("port");
+        return !name.trim().isEmpty() && name.length() <= 48 && payload.optString("deviceType").length() <= 32
+                && port instanceof Integer && (Integer) port >= 1 && (Integer) port <= 65535;
+    }
+
+    /** Measures real round trips to the peer and verifies who answers. */
+    private JSONObject testConnection(String id) throws Exception {
+        Peer peer = discovered.get(id);
+        if (peer == null) throw new Exception("Device is no longer online");
+        double[] samples = new double[5];
+        for (int index = 0; index < samples.length; index++) {
+            long started = System.nanoTime();
+            JSONObject packet = httpJson(peer.address, peer.port, "GET", "/peer/info", null);
+            samples[index] = (System.nanoTime() - started) / 1e6;
+            JSONObject data = packet.getJSONObject("data");
+            if (!peer.signingPublicKey.equals(data.optString("signingPublicKey")) || !verify(canonical(data).getBytes(StandardCharsets.UTF_8), packet.optString("signature"), peer.signingPublicKey)) throw new Exception("Another device answered at this address");
+        }
+        Arrays.sort(samples);
+        return new JSONObject().put("deviceId", id).put("name", peer.name).put("latencyMs", Math.round(samples[2] * 10) / 10.0)
+                .put("slowestMs", Math.round(samples[4] * 10) / 10.0).put("samples", samples.length);
     }
 
     private JSONObject manualPeer(String value) throws Exception { return probeManualPeer(value, true); }
@@ -657,44 +687,58 @@ final class AndroidPeerService {
             byte[] body = readExact(input, length);
             if ("GET".equals(request[0]) && "/peer/info".equals(request[1])) {
                 writeResponse(socket.getOutputStream(), 200, announcement());
+            } else if ("POST".equals(request[0]) && "/peer/pair/start".equals(request[1])) {
+                writeResponse(socket.getOutputStream(), 200, startPair(new JSONObject(new String(body, StandardCharsets.UTF_8))));
+            } else if ("POST".equals(request[0]) && "/peer/pair/finish".equals(request[1])) {
+                writeResponse(socket.getOutputStream(), 200, finishPair(new JSONObject(new String(body, StandardCharsets.UTF_8)), socket.getInetAddress().getHostAddress()));
             } else if ("POST".equals(request[0]) && "/peer/pair".equals(request[1])) {
-                writeResponse(socket.getOutputStream(), 200, acceptPair(new JSONObject(new String(body, StandardCharsets.UTF_8)), socket.getInetAddress().getHostAddress()));
+                writeResponse(socket.getOutputStream(), 426, new JSONObject().put("error", "Update DropSync on both devices, then pair again"));
             } else writeResponse(socket.getOutputStream(), 404, new JSONObject().put("error", "Unknown peer endpoint"));
         } catch (Exception error) {
             try { writeResponse(socket.getOutputStream(), 400, new JSONObject().put("error", "Peer request was rejected or interrupted. Check the receiving device for details.")); } catch (Exception ignored) { }
         } finally { acceptedSockets.remove(socket); try { socket.close(); } catch (Exception ignored) { } }
     }
 
-    private synchronized JSONObject acceptPair(JSONObject envelope, String sourceAddress) throws Exception {
-        if (envelope.optInt("version") != 1 || !envelope.optString("requestId").matches("^[a-fA-F0-9-]{36}$")) throw new IOException("Unsupported pairing envelope");
-        PairingSession session = pairingSession;
-        if (session == null || session.expiresAt < System.currentTimeMillis()) throw new Exception("No active pairing session");
-        session.attempts += 1;
-        if (session.attempts > 5) { pairingSession = null; throw new Exception("Too many pairing attempts"); }
-        String requestId = envelope.getString("requestId");
-        byte[] salt = base64UrlDecode(envelope.getString("salt"));
-        if (salt.length != 32) throw new Exception("Invalid pairing salt");
-        byte[] secret = new byte[32];
-        exchangePrivate.generateSecret(new X25519PublicKeyParameters(rawPublic(envelope.getString("ephemeralPublicKey"), X25519_SPKI_PREFIX), 0), secret, 0);
-        byte[] key = hkdf(secret, salt, ("DropSync transfer v1\0pairing:" + requestId).getBytes(StandardCharsets.UTF_8), 32);
-        JSONObject payload = open(key, requestId, envelope);
-        if (!constantTimeEquals(session.code, payload.optString("code"))) throw new Exception("Pairing code is invalid");
-        JSONObject identity = payload.getJSONObject("identity");
-        if (!validateIdentity(identity) || payload.optString("name").trim().isEmpty() || payload.optString("name").length() > 48 || Math.abs(System.currentTimeMillis() - payload.getLong("timestamp")) > 120_000) throw new Exception("Invalid peer identity");
-        if (!verify(ProtocolJson.canonical(pairingProof(payload)).getBytes(StandardCharsets.UTF_8), payload.optString("proof"), identity.getString("signingPublicKey"))) throw new Exception("Pairing identity proof is invalid; update both devices");
+    private synchronized JSONObject startPair(JSONObject request) throws Exception {
+        String requestId = request.optString("requestId");
+        JSONObject identity = request.getJSONObject("identity");
+        if (request.optInt("version") != PairingExchange.VERSION || !requestId.matches("^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$") || !validateIdentity(identity)) throw new IOException("Invalid pairing request");
         String id = identity.getString("deviceId");
         if (!configuration.peerAllowed(id)) throw new IOException("Device is not allowed by organization policy");
-        if (payload.has("port") && (!(payload.get("port") instanceof Number) || payload.getDouble("port") != payload.getInt("port") || payload.getInt("port") < 1 || payload.getInt("port") > 65535)) throw new IOException("Invalid peer port");
         Peer pinned = trusted.get(id);
         if (pinned != null && (!pinned.signingPublicKey.equals(identity.getString("signingPublicKey")) || !pinned.exchangePublicKey.equals(identity.getString("exchangePublicKey")))) throw new Exception("Pinned identity changed. Remove trust and verify the fingerprint before pairing again.");
+        PairingSession session = pairingSession;
+        if (session == null || session.expiresAt < System.currentTimeMillis()) throw new Exception("No active pairing session");
+        // Every start costs one attempt: the confirmation below lets the caller check one guess.
+        session.attempts += 1;
+        if (session.attempts > 5) { pairingSession = null; throw new Exception("Too many pairing attempts"); }
+        if (session.pending.containsKey(requestId)) throw new IOException("Invalid pairing request");
+        PairingExchange exchange = new PairingExchange(false, session.code, requestId,
+                PairingExchange.identity(id, identity.getString("signingPublicKey"), identity.getString("exchangePublicKey")),
+                PairingExchange.identity(deviceId, signingPublicPem, exchangePublicPem), randomBytes(32));
+        PairingExchange.Keys keys = exchange.finish(base64UrlDecode(request.getString("share")));
+        session.pending.put(requestId, new PendingPair(Peer.fromIdentity(identity, "DropSync device", "", PEER_PORT, null, "desktop").identityJson(), keys));
+        return new JSONObject().put("share", base64Url(exchange.share)).put("confirmation", base64Url(keys.confirmation));
+    }
+
+    private synchronized JSONObject finishPair(JSONObject envelope, String sourceAddress) throws Exception {
+        PairingSession session = pairingSession;
+        String requestId = envelope.optString("requestId");
+        PendingPair pending = session == null || session.expiresAt < System.currentTimeMillis() || envelope.optInt("version") != PairingExchange.VERSION ? null : session.pending.remove(requestId);
+        if (pending == null) throw new Exception("No active pairing session");
+        JSONObject identity = pending.identity;
+        JSONObject payload = open(pending.keys.initiatorKey, requestId, envelope);
+        if (!validPairingDetails(payload) || !verify(pairingProof("initiator", pending.keys, identity, payload), payload.optString("proof"), identity.getString("signingPublicKey"))) throw new Exception("Invalid peer identity");
+        String id = identity.getString("deviceId");
         Peer live = discovered.get(id);
-        String address = sourceAddress;
-        int port = payload.optInt("port", live == null ? PEER_PORT : live.port);
-        Peer peer = Peer.fromIdentity(identity, payload.optString("name", "DropSync device"), address, port, live == null ? null : live.capabilities,
+        int port = payload.getInt("port");
+        Peer peer = Peer.fromIdentity(identity, payload.getString("name"), sourceAddress, port, live == null ? null : live.capabilities,
                 live == null ? payload.optString("deviceType", "desktop") : live.deviceType);
         trusted.put(id, peer); saveTrusted(); pairingSession = null; notifyDevices();
         if (privateAddress(sourceAddress)) { configuration.rememberPeer(sourceAddress + ":" + port); try { probes.execute(() -> { try { probeManualPeer(sourceAddress + ":" + port, false); } catch (Exception ignored) { } }); } catch (java.util.concurrent.RejectedExecutionException ignored) { } }
-        return seal(key, requestId, new JSONObject().put("identity", publicIdentity()).put("name", getDeviceName()).put("deviceType", ownDeviceType()));
+        JSONObject answer = pairingDetails();
+        answer.put("proof", sign(pairingProof("responder", pending.keys, publicIdentity(), answer)));
+        return seal(pending.keys.responderKey, requestId, answer);
     }
 
     private JSONObject httpJson(String host, int port, String method, String path, JSONObject body) throws Exception {
@@ -727,10 +771,9 @@ final class AndroidPeerService {
         }
     }
 
-    private static JSONObject pairingProof(JSONObject payload) throws Exception {
-        JSONObject proof = new JSONObject().put("code", payload.getString("code")).put("identity", payload.getJSONObject("identity"))
-                .put("name", payload.getString("name")).put("deviceType", payload.optString("deviceType", "desktop")).put("timestamp", payload.getLong("timestamp"));
-        if (payload.has("port")) proof.put("port", payload.get("port")); return proof;
+    private static byte[] pairingProof(String role, PairingExchange.Keys keys, JSONObject identity, JSONObject payload) throws Exception {
+        return ProtocolJson.canonical(new JSONObject().put("protocol", PairingExchange.LABEL).put("role", role).put("session", base64Url(keys.session)).put("identity", identity)
+                .put("name", payload.getString("name")).put("deviceType", payload.getString("deviceType")).put("port", payload.getInt("port"))).getBytes(StandardCharsets.UTF_8);
     }
 
     private static boolean privateAddress(String address) {
@@ -741,7 +784,7 @@ final class AndroidPeerService {
         byte[] nonce = randomBytes(12);
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(key, "AES"), new GCMParameterSpec(128, nonce));
-        cipher.updateAAD(("DropSync pairing v1\0" + requestId).getBytes(StandardCharsets.UTF_8));
+        cipher.updateAAD(("DropSync pairing v2\0" + requestId).getBytes(StandardCharsets.UTF_8));
         byte[] encryptedAndTag = cipher.doFinal(payload.toString().getBytes(StandardCharsets.UTF_8));
         int tagOffset = encryptedAndTag.length - 16;
         return new JSONObject().put("nonce", base64Url(nonce))
@@ -756,7 +799,7 @@ final class AndroidPeerService {
         if (nonce.length != 12 || tag.length != 16 || ciphertext.length > 32 * 1024) throw new Exception("Invalid pairing envelope");
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"), new GCMParameterSpec(128, nonce));
-        cipher.updateAAD(("DropSync pairing v1\0" + requestId).getBytes(StandardCharsets.UTF_8));
+        cipher.updateAAD(("DropSync pairing v2\0" + requestId).getBytes(StandardCharsets.UTF_8));
         return new JSONObject(new String(cipher.doFinal(concat(ciphertext, tag)), StandardCharsets.UTF_8));
     }
 
@@ -880,8 +923,13 @@ final class AndroidPeerService {
     private static String hexString(byte[] value) { StringBuilder result=new StringBuilder(value.length*2); for(byte item:value)result.append(String.format(Locale.ROOT,"%02x",item&255)); return result.toString(); }
 
     private static final class PairingSession {
-        final String code; final long expiresAt; int attempts;
+        final String code; final long expiresAt; int attempts; final Map<String, PendingPair> pending = new HashMap<>();
         PairingSession(String code, long expiresAt) { this.code = code; this.expiresAt = expiresAt; }
+    }
+
+    private static final class PendingPair {
+        final JSONObject identity; final PairingExchange.Keys keys;
+        PendingPair(JSONObject identity, PairingExchange.Keys keys) { this.identity = identity; this.keys = keys; }
     }
 
     private static final class Peer {

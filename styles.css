@@ -790,6 +790,7 @@ p { line-height: 1.5; }
    NETWORK
    ============================================================ */
 .network-grid { display: grid; grid-template-columns: minmax(340px, 1fr) minmax(0, 1.3fr); gap: 16px; margin-bottom: 16px; align-items: start; }
+.network-grid > .card { margin-top: 0; }
 .net-hero { display: flex; align-items: center; gap: 14px; padding: 4px 0 14px; }
 .test-result { margin-top: 14px; padding: 12px 14px; background: var(--bg1); border: 1px solid var(--border); border-radius: var(--r-md); }
 .test-note { margin-top: 9px; font-size: 12px; color: var(--text-2); }

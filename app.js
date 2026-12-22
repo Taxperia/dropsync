@@ -842,28 +842,6 @@ $("#clearCache")?.addEventListener("click", (e) => {
   }, 1000);
 });
 
-/* ---------------- Network test ---------------- */
-$("#runTest")?.addEventListener("click", () => {
-  const box = $("#testResult"), bar = $("#testResult .progress-fill"), note = $("#testNote");
-  box.hidden = false;
-  let p = 0;
-  const stages = ["Measuring latency…", "Testing throughput…", "Verifying discovery…", "Complete"];
-  const iv = setInterval(() => {
-    p += 4;
-    bar.style.width = Math.min(100, p) + "%";
-    note.textContent = stages[Math.min(stages.length - 1, Math.floor(p / 28))];
-    if (p >= 100) {
-      clearInterval(iv);
-      note.innerHTML = `<span class="badge badge-success"><svg class="icon icon-xs"><use href="#i-check"/></svg>Healthy</span> 2 ms latency · 94 MB/s throughput · discovery active`;
-      toast("Connection test passed", "Everything looks healthy", "success");
-    }
-  }, 60);
-});
-$("#refreshNet")?.addEventListener("click", (e) => {
-  e.currentTarget.classList.add("is-loading");
-  setTimeout(() => { e.currentTarget.classList.remove("is-loading"); toast("Network refreshed", "7 devices discovered", "info"); }, 900);
-});
-
 /* ---------------- Notifications ---------------- */
 const bellBtn = $("#bellBtn"), notifPopover = $("#notifPopover");
 bellBtn.addEventListener("click", (e) => {

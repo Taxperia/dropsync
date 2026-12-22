@@ -1064,12 +1064,46 @@ function renderStaticDataAsLive() {
     });
     connection.append(heading, specs);
     grid.appendChild(connection);
+    grid.appendChild(createConnectionTests());
     networkPage.appendChild(grid);
   }
   renderTrustedContacts();
   renderSearchData();
   const current = parseHash().page || "dashboard";
   if (PAGE_META[current]) $("#pageSubtitle").textContent = PAGE_META[current][1];
+}
+
+const connectionTests = new Map();
+function createConnectionTests() {
+  const card = document.createElement("div");
+  card.className = "card";
+  const heading = document.createElement("h3");
+  heading.className = "section-title";
+  heading.textContent = "Connection Test";
+  const list = document.createElement("dl");
+  list.className = "spec-list";
+  const devices = runtimeState.devices.filter((device) => device.online && device.deviceId !== runtimeState.self.deviceId);
+  devices.forEach((device) => {
+    const row = document.createElement("div");
+    const name = document.createElement("dt"); name.textContent = device.name;
+    const result = document.createElement("dd");
+    const text = document.createElement("span"); text.setAttribute("role", "status"); text.textContent = connectionTests.get(device.deviceId) || "";
+    const button = document.createElement("button"); button.className = "btn btn-secondary btn-xs"; button.textContent = "Test";
+    button.setAttribute("aria-label", `Test connection to ${device.name}`);
+    button.addEventListener("click", async () => {
+      button.disabled = true; text.textContent = "Testing… ";
+      let message;
+      try {
+        const test = await apiRequest(`/api/devices/${device.deviceId}/test`, { method: "POST" });
+        message = `${test.latencyMs} ms typical, ${test.slowestMs} ms slowest `;
+      } catch (error) { message = `Failed: ${error.message} `; }
+      connectionTests.set(device.deviceId, message);
+      text.textContent = message; button.disabled = false;
+    });
+    result.append(text, button); row.append(name, result); list.appendChild(row);
+  });
+  card.append(heading, devices.length ? list : createEmpty("No device is online to test."));
+  return card;
 }
 
 async function pairSelectedDevice() {

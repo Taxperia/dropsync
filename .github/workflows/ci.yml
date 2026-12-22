@@ -22,3 +22,22 @@ jobs:
         run: docker pull node:22-bookworm-slim
       - name: Test in a constrained container
         run: bash scripts/test-isolated.sh
+  android-pairing-interop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Fetch pinned Bouncy Castle
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/bcprov.jar" https://repo1.maven.org/maven2/org/bouncycastle/bcprov-jdk18on/1.79/bcprov-jdk18on-1.79.jar
+          echo "0d81ecc3124536b539bce9aa3fe9621b7f84c9cee371b635a5b31c78b79ab1da  $RUNNER_TEMP/bcprov.jar" | sha256sum --check
+      - name: Compare Android and Node pairing
+        env:
+          DROPSYNC_BCPROV_JAR: ${{ runner.temp }}/bcprov.jar
+        run: npm run test:android-pairing

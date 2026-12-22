@@ -47,7 +47,7 @@ EXE/APK files are distributed as release assets. They are not committed to the s
 
 ## Get started
 
-1. Install 0.7.0 on both devices. On Windows, finish the one-time setup with a device name and receiving folder; later launches open the workspace directly. Use the same LAN or an existing Tailscale network.
+1. Install the same version on both devices. The current source uses a new pairing protocol: devices that are already paired keep working, but a new pairing needs the update on both sides (the published 0.7.0 preview cannot pair with it). On Windows, finish the one-time setup with a device name and receiving folder; later launches open the workspace directly. Use the same LAN or an existing Tailscale network.
 2. Find the other device, compare its fingerprint through a trusted channel, and enter its six-digit pairing code.
 3. Choose files, select the paired device, and send. The receiver accepts or declines the request.
 4. Find the result in **Shared** or the receiving folder. Opening a received file is always a separate user action.

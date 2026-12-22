@@ -31,7 +31,8 @@ final class AndroidReceiver {
     private final Map<String, Lease> authorized = new LinkedHashMap<>();
     private final Map<String, Long> denied = new LinkedHashMap<>();
     private final LinkedHashMap<String, JSONObject> history = new LinkedHashMap<>();
-    private static final Set<String> EXECUTABLE = new HashSet<>(Arrays.asList("exe","com","scr","msi","msp","bat","cmd","ps1","vbs","vbe","js","jse","wsf","wsh","hta","lnk","url","reg","pif","gadget","cpl","chm","scf","sct","sh","bash","zsh","py","pyw","pl","rb","desktop","appimage","app","pkg","dmg","deb","rpm","jar","apk","iso","img","docm","xlsm","pptm","xlam"));
+    private static final Set<String> EXECUTABLE = new HashSet<>(Arrays.asList("exe","com","scr","msi","msp","bat","cmd","ps1","vbs","vbe","js","jse","wsf","wsh","hta","lnk","url","reg","pif","gadget","cpl","chm","scf","sct","sh","bash","zsh","py","pyw","pl","rb","desktop","appimage","app","pkg","dmg","deb","rpm","jar","apk","iso","img","docm","xlsm","pptm","xlam",
+            "vhd","vhdx","msix","msixbundle","appx","appxbundle","appinstaller","msc","mst","xll","ps1xml","psm1","psd1","psc1","application","appref-ms","settingcontent-ms","library-ms","search-ms","inf","diagcab","xlsb","xltm","dotm","potm","ppam","ppsm","sldm","command","run","flatpakref","xapk","apks","apkm","aab","mpkg","workflow","csh","ksh","fish"));
     AndroidReceiver(Context context, AndroidPeerService owner, Runnable changed) {
         this.context = context.getApplicationContext(); this.owner = owner; this.changed = changed;
         records = new SecretStore(context, "dropsync.incoming.v1"); quarantine = new File(context.getFilesDir(), "receiving");

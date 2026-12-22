@@ -2,6 +2,7 @@
 const { app, BrowserWindow, dialog, shell, utilityProcess, safeStorage, Tray, Menu, Notification, powerSaveBlocker, nativeImage } = require("electron");
 const path = require("node:path");
 const fs = require("node:fs");
+const crypto = require("node:crypto");
 const { DesktopUpdater } = require("./updater");
 const { unlockDesktopVault } = require("./vault");
 const { dataDirectory } = require("../src/data-directory");
@@ -46,6 +47,8 @@ else {
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid DropSync port");
     await reservePortCheck(port);
     const directory = dataDirectory();
+    const windowKey = crypto.randomBytes(32).toString("base64url");
+    const localRequest = { headers: { "X-DropSync-Window": windowKey } };
     const unlocked = await unlockDesktopVault(directory, safeStorage);
     const updater = new DesktopUpdater({ app, shell });
     if (!smokeTest) updater.start();
@@ -58,7 +61,7 @@ else {
     let startupError = "";
     service.stdout?.on("data", (data) => smokeLog(data.toString()));
     service.stderr?.on("data", (data) => { startupError = (startupError + data.toString()).slice(-2000); smokeLog(data.toString()); });
-    service.on("spawn", () => { service.postMessage({ type: "vault-unlock", directory, key: unlocked.key, provider: unlocked.provider }); unlocked.key.fill(0); smokeLog("service spawned"); });
+    service.on("spawn", () => { service.postMessage({ type: "vault-unlock", directory, key: unlocked.key, provider: unlocked.provider, windowKey }); unlocked.key.fill(0); smokeLog("service spawned"); });
     service.on("message", (message) => {
       smokeLog(`service message ${JSON.stringify(message)}`);
       if (message.type === "runtime-state") {
@@ -115,6 +118,10 @@ else {
         tray.on("double-click", () => { mainWindow.show(); mainWindow.focus(); });
         mainWindow.on("close", (event) => { if (!shuttingDown && keepRunning) { event.preventDefault(); mainWindow.hide(); } });
       }
+      mainWindow.webContents.session.webRequest.onBeforeSendHeaders({ urls: [`${origin}/api/*`] }, (details, callback) => {
+        const own = details.webContentsId === mainWindow.webContents.id;
+        callback({ requestHeaders: own ? { ...details.requestHeaders, ...localRequest.headers } : details.requestHeaders });
+      });
       mainWindow.webContents.setUserAgent(mainWindow.webContents.getUserAgent() + " DropSyncDesktop/0.7.0");
       const openExternal = (value) => {
         try {
@@ -167,7 +174,7 @@ else {
               if (await mainWindow.webContents.executeJavaScript("runtimeState.settings.ui['desktop-setup-complete'] === true")) break;
               await new Promise((resolve) => setTimeout(resolve, 100));
             }
-            const saved = await fetch(`${origin}/api/bootstrap`).then((response) => response.json());
+            const saved = await fetch(`${origin}/api/bootstrap`, localRequest).then((response) => response.json());
             if (saved.settings.ui["desktop-setup-complete"] !== true || saved.settings.deviceName !== "Smoke desktop" || saved.settings.downloadDirectory !== setup.directory) throw new Error("Setup settings were not persisted");
             smokeLog("first-run setup verified: validation, folder cancellation, saved device name and receiving folder");
           }
@@ -193,10 +200,9 @@ else {
             smokeLog("received file actions verified via service IPC (shell launch suppressed in smoke)");
           }
           if (process.env.DROPSYNC_SMOKE_PEER_FILE) {
-            const crypto = require("node:crypto");
             const { createEphemeralExchange, deriveTransferKey, sealFileInfo, signObject } = require("../src/security");
             const peer = JSON.parse(fs.readFileSync(process.env.DROPSYNC_SMOKE_PEER_FILE, "utf8"));
-            const bootstrap = await fetch(`${origin}/api/bootstrap`).then((response) => response.json());
+            const bootstrap = await fetch(`${origin}/api/bootstrap`, localRequest).then((response) => response.json());
             const prepare = async () => {
               const ephemeral = createEphemeralExchange(), salt = crypto.randomBytes(32), id = crypto.randomUUID();
               const receiver = require("../src/utils").readJson(path.join(process.env.DROPSYNC_DATA_DIR, "identity.json"), null);
@@ -222,7 +228,7 @@ else {
             await mainWindow.webContents.executeJavaScript("decideIncoming(false)");
             await prepare(); await waitModal();
             await mainWindow.webContents.executeJavaScript("decideIncoming(true)");
-            const pending = await fetch(`${origin}/api/incoming`).then((response) => response.json());
+            const pending = await fetch(`${origin}/api/incoming`, localRequest).then((response) => response.json());
             if (pending.requests.length) throw new Error("Approval did not resolve");
             smokeLog("incoming modal verified: authenticated request -> close -> reopen -> decline / accept");
           }

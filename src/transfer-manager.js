@@ -513,7 +513,7 @@ class TransferManager {
       enforceIncomingPolicy(meta.fileName, this.store.settings);
       // Atomic no-replace publication. rename() can overwrite an existing file on Unix.
       while (true) {
-        try { fs.linkSync(partPath, targetPath); break; }
+        try { publishWithoutReplacing(partPath, targetPath); break; }
         catch (error) {
           if (error.code !== "EEXIST") throw error;
           targetPath = uniquePath(this.store.settings.downloadDirectory, meta.fileName);
@@ -541,4 +541,18 @@ class TransferManager {
   }
 }
 
-module.exports = { TransferManager, expectedWireSize, publicTransfer };
+function publishWithoutReplacing(source, target) {
+  try { fs.linkSync(source, target); }
+  catch (error) {
+    // FAT, exFAT and some network folders have no hard links. An exclusive copy
+    // still never replaces an existing file; it only takes longer.
+    if (!["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EXDEV", "EMLINK", "EISDIR", "EINVAL", "UNKNOWN"].includes(error.code)) throw error;
+    try { fs.copyFileSync(source, target, fs.constants.COPYFILE_EXCL); }
+    catch (copyError) {
+      if (copyError.code !== "EEXIST") try { fs.unlinkSync(target); } catch { /* nothing was written */ }
+      throw copyError;
+    }
+  }
+}
+
+module.exports = { TransferManager, publishWithoutReplacing, expectedWireSize, publicTransfer };
