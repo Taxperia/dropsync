@@ -6,7 +6,7 @@
   const settingsBody = $("#ov-settings .settings-body") || $("#settingsNav").parentElement;
   const settingsPage = $(".page[data-page='settings-page']");
   const mobileSettings = isNativeAndroid;
-  const productVersion = "0.7.0";
+  const productVersion = "0.8.0";
   const authConfig = window.DROPSYNC_AUTH || {};
   const authConfigured = (() => {
     try {
@@ -42,9 +42,14 @@
     }
   }, true);
   document.addEventListener("change", (event) => {
-    const label = event.target.getAttribute("aria-label");
-    if (label === "Theme") setTheme(event.target.value);
-    if (label === "Phone name") {
+    const setting = event.target.closest(".set-row")?.dataset.label;
+    if (setting === "Theme") setTheme(event.target.value);
+    if (setting === "Language") {
+      preferences.language = event.target.value;
+      localStorage.setItem("dropsync.preferences", JSON.stringify(preferences));
+      window.DropSyncI18n.setLanguage(preferences.language);
+    }
+    if (setting === "Phone name") {
       preferences.phoneName = event.target.value.trim().slice(0, 48);
       localStorage.setItem("dropsync.preferences", JSON.stringify(preferences));
       runtimeState.self.name = preferences.phoneName || "My phone";
@@ -52,7 +57,7 @@
     }
   });
   document.addEventListener("click", (event) => {
-    if (event.target.closest("[aria-label='Reduce motion']")) {
+    if (event.target.closest(".toggle")?.closest("[data-label='Reduce motion']")) {
       preferences.reduceMotion = event.target.closest("button").getAttribute("aria-checked") === "true";
       document.documentElement.classList.toggle("reduce-motion", preferences.reduceMotion);
       localStorage.setItem("dropsync.preferences", JSON.stringify(preferences));

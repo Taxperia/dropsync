@@ -24,7 +24,7 @@
   const showError = (error) => toast("Could not complete this action", error.message, "error");
   window.renderDropSyncSettings = async (cat, pane) => {
     if (cat.custom === "project-about") {
-      settingsShell(cat, pane, `<article class="project-about"><span class="eyebrow">DROPSYNC ${escapeHTML(runtimeState.version || "0.7.0")}</span><h2>Your devices, connected.</h2><p>${escapeHTML(project.purpose)}</p>
+      settingsShell(cat, pane, `<article class="project-about"><span class="eyebrow">DROPSYNC ${escapeHTML(runtimeState.version || "0.8.0")}</span><h2>Your devices, connected.</h2><p>${escapeHTML(project.purpose)}</p>
         <dl class="about-facts"><div><dt>Project owner</dt><dd>${escapeHTML(project.owner)}</dd></div><div><dt>Built for</dt><dd>Windows · macOS · Linux · Android</dd></div><div><dt>Connections</dt><dd>Local network and your Tailscale network</dd></div><div><dt>License</dt><dd>${escapeHTML(project.license)}</dd></div></dl>
         <h3>Credits</h3><p>Product direction and ownership: ${escapeHTML(project.owner)}. Built with Node.js, Electron, Android and Bouncy Castle. Third-party components retain their own licenses.</p>
         <p class="muted">Free noncommercial use. Commercial rights are reserved to ${escapeHTML(project.owner)} or require separate written permission.</p><div class="update-actions"><button class="btn btn-secondary" data-feature-action="license">Read license</button><span id="projectRepository"></span></div></article>`);

@@ -169,14 +169,39 @@ function createDeviceCard(device) {
     action.textContent = !device.trusted ? "Pair Device" : canSend ? "Send Files" : "Paired";
     action.disabled = !device.online || (device.trusted && !canSend);
     footer.appendChild(action);
+    if (device.trusted) {
+      details.appendChild(incomingRule(device));
+      const remove = document.createElement("button");
+      remove.type = "button"; remove.className = "icon-btn"; remove.dataset.removeTrusted = device.deviceId;
+      remove.title = "Remove trust"; remove.setAttribute("aria-label", `Remove trust for ${device.name}`);
+      remove.appendChild(svgIcon("i-unplug", "icon icon-sm"));
+      footer.appendChild(remove);
+    }
   }
   card.append(head, details, footer);
   return card;
 }
 
+// What this device does with files from one paired device.
+function incomingRule(device) {
+  const row = document.createElement("label");
+  row.className = "device-card-row";
+  const label = document.createElement("span"); label.textContent = "Incoming files";
+  const select = document.createElement("select");
+  select.className = "device-rule"; select.dataset.incomingRule = device.deviceId;
+  const managed = (runtimeState.managedSettings || []).includes("requireIncomingApproval");
+  for (const [value, text] of [["default", "Use my setting"], ["auto", "Accept automatically"], ["ask", "Always ask"], ["block", "Block"]]) {
+    const option = document.createElement("option"); option.value = value; option.textContent = text; option.disabled = managed && value === "auto"; select.appendChild(option);
+  }
+  select.value = device.incoming || "default";
+  row.append(label, select);
+  return row;
+}
+
 function renderDevices() {
   const grid = $("#deviceGrid");
-  if (grid) {
+  // A list that is being used must not be replaced under the pointer.
+  if (grid && !grid.contains(document.activeElement?.closest("select"))) {
     grid.replaceChildren();
     runtimeState.devices.forEach((device) => grid.appendChild(createDeviceCard(device)));
     const hasPeers = runtimeState.devices.length > 0;
@@ -247,12 +272,13 @@ function renderDevices() {
 
   const sendList = $("#sendDeviceList");
   if (sendList) {
-    const selectedId = sendList.querySelector(".is-selected")?.dataset.device;
+    const selectedIds = new Set([...sendList.querySelectorAll(".is-selected")].map((item) => item.dataset.device));
     sendList.replaceChildren();
-    runtimeState.devices.filter((device) => device.trusted && device.online && runtimeState.capabilities?.transferSend !== false && device.capabilities?.transferReceive !== false).forEach((device, index) => {
+    runtimeState.devices.filter((device) => device.trusted && device.online && runtimeState.capabilities?.transferSend !== false && device.capabilities?.transferReceive !== false).forEach((device) => {
       const button = document.createElement("button");
       button.type = "button";
-      button.className = `send-device ${(selectedId ? selectedId === device.deviceId : index === 0) ? "is-selected" : ""}`;
+      button.className = `send-device ${selectedIds.has(device.deviceId) ? "is-selected" : ""}`;
+      button.setAttribute("aria-pressed", String(selectedIds.has(device.deviceId)));
       button.dataset.device = device.deviceId;
       button.dataset.name = device.name;
       button.dataset.icon = deviceIcon(device);
@@ -324,14 +350,50 @@ function bytesToBase64Url(text) {
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
 
+// Folder of a file inside a chosen or dropped folder: "Trip/Day 1/a.jpg" gives "Trip/Day 1".
+function folderOf(relativePath) { return String(relativePath || "").split("/").filter(Boolean).slice(0, -1).join("/"); }
+
+async function droppedFiles(transfer) {
+  // Entries must be taken before the first await; the browser empties the list afterwards.
+  const plain = [...transfer.files], entries = [...transfer.items].map((item) => item.webkitGetAsEntry?.()).filter(Boolean);
+  if (!entries.length) return plain;
+  const found = [];
+  const walk = async (entry) => {
+    if (entry.isFile) {
+      const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
+      found.push({ file, folder: folderOf(entry.fullPath) });
+    } else {
+      const reader = entry.createReader();
+      for (;;) {
+        const children = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+        if (!children.length) break;
+        for (const child of children) await walk(child);
+      }
+    }
+    if (found.length > 500) throw new Error("Choose up to 500 files at a time");
+  };
+  for (const entry of entries) await walk(entry);
+  return found;
+}
+function receiveDroppedFiles(transfer) {
+  droppedFiles(transfer).then(uploadSelectedFiles).catch((error) => toast("File staging failed", error.message, "error"));
+}
+
+let uploading = 0;
 async function uploadSelectedFiles(fileList) {
-  const files = [...fileList];
+  uploading++;
+  try { await stageSelectedFiles(fileList); } finally { uploading--; }
+}
+async function stageSelectedFiles(fileList) {
+  const files = [...fileList].map((item) => item.file ? item : { file: item, folder: folderOf(item.webkitRelativePath) });
   if (!files.length) return;
-  for (const file of files) {
-    toast("Staging file", `${file.name} · ${formatBytes(file.size)}`, "info", 1800);
+  if (files.length + runtimeState.stagedFiles.length > 500) throw new Error("Choose up to 500 files at a time");
+  if (files.length > 3) toast("Preparing files", `${files.length} files`, "info", 2400);
+  for (const { file, folder } of files) {
+    if (files.length <= 3) toast("Staging file", `${file.name} · ${formatBytes(file.size)}`, "info", 1800);
     const record = await apiRequest("/api/stage", {
       method: "POST",
-      headers: { "X-DropSync-File-Name": bytesToBase64Url(file.name) },
+      headers: { "X-DropSync-File-Name": bytesToBase64Url(file.name), ...(folder ? { "X-DropSync-Folder": bytesToBase64Url(folder) } : {}) },
       body: file,
     });
     runtimeState.stagedFiles.push(record);
@@ -354,7 +416,7 @@ function renderStagedFiles() {
     const name = document.createElement("p");
     name.textContent = file.name;
     const size = document.createElement("span");
-    size.textContent = formatBytes(file.size);
+    size.textContent = [formatBytes(file.size), file.folder].filter(Boolean).join(" · ");
     body.append(name, size);
     const remove = document.createElement("button");
     remove.type = "button";
@@ -371,13 +433,13 @@ function renderStagedFiles() {
 }
 
 function prepareRealSend() {
-  if (runtimeState.importState?.busy) return toast("Preparing files", "Wait for the selected files to finish loading", "info");
+  if (runtimeState.importState?.busy || uploading) return toast("Preparing files", "Wait for the selected files to finish loading", "info");
   if (runtimeState.capabilities?.transferSend === false) return toast("Sending unavailable", "Update the Android app to enable file sending", "warning");
-  const selected = $("#sendDeviceList .send-device.is-selected");
-  if (!selected) return toast("Choose a device", "Pair an online device before sending", "warning");
+  const devices = $$("#sendDeviceList .send-device.is-selected"), selected = devices[0];
+  if (!selected) return toast("Choose a device", $("#sendDeviceList .send-device") ? "Select one or more devices" : "Pair an online device before sending", "warning");
   if (!runtimeState.stagedFiles.length) return toast("Choose files", "Add at least one file to continue", "warning");
   $("#ov-send .modal-head h3").textContent = "Confirm encrypted transfer";
-  $("#confirmDevName").textContent = `Sending to ${selected.dataset.name}`;
+  $("#confirmDevName").textContent = `Sending to ${devices.map((item) => item.dataset.name).join(", ")}`;
   $("#confirmDevIcon").replaceChildren(svgIcon(selected.dataset.icon || "i-laptop").querySelector("use"));
   const total = runtimeState.stagedFiles.reduce((sum, file) => sum + file.size, 0);
   const stats = $$("#ov-send .confirm-stats b");
@@ -396,7 +458,7 @@ function prepareRealSend() {
     const name = document.createElement("p");
     name.textContent = file.name;
     const detail = document.createElement("span");
-    detail.textContent = `SHA-256 verified · ${formatBytes(file.size)}`;
+    detail.textContent = [formatBytes(file.size), file.folder].filter(Boolean).join(" · ");
     body.append(name, detail);
     item.append(badge, body);
     list.appendChild(item);
@@ -405,23 +467,24 @@ function prepareRealSend() {
 }
 
 async function startRealTransfers() {
-  const selected = $("#sendDeviceList .send-device.is-selected");
-  if (!selected || !runtimeState.stagedFiles.length) return prepareRealSend();
+  const devices = $$("#sendDeviceList .send-device.is-selected");
+  if (!devices.length || !runtimeState.stagedFiles.length) return prepareRealSend();
   const fileIds = runtimeState.stagedFiles.map((file) => file.id);
   const result = await apiRequest("/api/transfers/send", {
     method: "POST",
-    body: { deviceId: selected.dataset.device, fileIds },
+    body: { deviceIds: devices.map((item) => item.dataset.device), fileIds },
   });
   result.transfers.forEach(updateTransfer);
   runtimeState.stagedFiles = [];
   renderStagedFiles();
   closeModal($("#ov-send"));
   location.hash = "#transfers";
-  toast("Encrypted transfer started", `${fileIds.length} file${fileIds.length === 1 ? "" : "s"} → ${selected.dataset.name}`, "accent");
+  toast("Encrypted transfer started", `${fileIds.length} file${fileIds.length === 1 ? "" : "s"} → ${devices.filter((item) => !result.errors?.some((error) => error.deviceId === item.dataset.device)).map((item) => item.dataset.name).join(", ")}`, "accent");
+  for (const failure of result.errors || []) toast(`Not sent to ${failure.name}`, failure.error, "error", 0);
 }
 
 async function pauseAllRealTransfers() {
-  const active = runtimeState.transfers.filter((item) => item.direction === "send" && ["connecting", "sending"].includes(item.status));
+  const active = runtimeState.transfers.filter((item) => item.direction === "send" && ["connecting", "sending", "awaiting-acceptance", "retrying"].includes(item.status));
   const results = await Promise.allSettled(active.map((transfer) => apiRequest(`/api/transfers/${transfer.id}/action`, {
     method: "POST",
     body: { action: "pause" },
@@ -450,6 +513,11 @@ function updateTransfer(transfer) {
   }
 }
 
+function statusLabel(status) {
+  const text = String(status).replace(/-/g, " ");
+  return text[0].toUpperCase() + text.slice(1);
+}
+
 function createTransferRow(transfer) {
   const row = document.createElement("article");
   row.className = `transfer-row lg ${transfer.status === "failed" ? "is-failed" : ""}`;
@@ -464,13 +532,14 @@ function createTransferRow(transfer) {
   const name = document.createElement("span");
   name.className = "transfer-name";
   name.textContent = transfer.fileName;
+  if (transfer.folder) name.title = `${transfer.folder}/${transfer.fileName}`;
   const direction = document.createElement("span");
   direction.className = "transfer-dir";
   direction.textContent = `${transfer.direction === "receive" ? "Receiving from" : "Sending to"} ${transfer.deviceName}`;
   const pct = document.createElement("span");
   pct.className = `transfer-pct ${transfer.status === "failed" ? "error" : ""}`;
   pct.textContent = ["completed", "failed", "cancelled"].includes(transfer.status)
-    ? transfer.status[0].toUpperCase() + transfer.status.slice(1)
+    ? statusLabel(transfer.status)
     : `${transfer.progress || 0}%`;
   top.append(name, direction, pct);
   const progress = document.createElement("div");
@@ -481,7 +550,8 @@ function createTransferRow(transfer) {
   progress.appendChild(fill);
   const meta = document.createElement("div");
   meta.className = "transfer-meta";
-  meta.append(document.createTextNode(`${formatBytes(transfer.bytesTransferred)} of ${formatBytes(transfer.size)} · ${transfer.status}`));
+  meta.append(document.createTextNode(`${formatBytes(transfer.bytesTransferred)} of ${formatBytes(transfer.size)}`), document.createTextNode(" · "), document.createTextNode(statusLabel(transfer.status)));
+  if (transfer.resumedFrom > 0) meta.append(document.createTextNode(" · "), document.createTextNode(`Resumed from ${formatBytes(transfer.resumedFrom)}`));
   const secure = document.createElement("span");
   secure.className = "encrypted";
   secure.append(svgIcon("i-lock", "icon icon-xs"), document.createTextNode("AES-256-GCM"));
@@ -504,7 +574,7 @@ function createTransferRow(transfer) {
     pause.appendChild(svgIcon(transfer.status === "paused" ? "i-play" : "i-pause", "icon icon-sm"));
     actions.appendChild(pause);
   }
-  if (["sending", "receiving", "paused", "connecting", "awaiting-acceptance", "waiting-for-sender", "scanning", "publishing", "retrying"].includes(transfer.status)) {
+  if (["queued", "sending", "receiving", "paused", "connecting", "awaiting-acceptance", "waiting-for-sender", "scanning", "publishing", "retrying"].includes(transfer.status)) {
     const cancel = document.createElement("button");
     cancel.type = "button";
     cancel.className = "icon-btn";
@@ -541,7 +611,7 @@ function ensureTransferContainer(parent, id) {
 function renderTransfers() {
   const groups = {
     active: runtimeState.transfers.filter((item) => ["connecting", "sending", "receiving", "paused", "awaiting-approval", "waiting-for-sender", "awaiting-acceptance", "scanning", "publishing", "retrying"].includes(item.status)),
-    queued: [],
+    queued: runtimeState.transfers.filter((item) => item.status === "queued"),
     completed: runtimeState.transfers.filter((item) => item.status === "completed"),
     failed: runtimeState.transfers.filter((item) => ["failed", "rejected"].includes(item.status)),
     cancelled: runtimeState.transfers.filter((item) => item.status === "cancelled"),
@@ -575,7 +645,7 @@ function renderTransfers() {
   });
   $$(".page[data-page='transfers'] .tab").forEach((tab) => {
     const key = tab.dataset.tab;
-    const count = key === "queued" ? 0 : groups[key]?.length || 0;
+    const count = groups[key]?.length || 0;
     const badge = tab.querySelector("em");
     if (badge) badge.textContent = String(count);
   });
@@ -626,13 +696,13 @@ function renderIncoming(requests = runtimeState.incomingRequests || [], autoOpen
     banner.append(text, review); $(".content").prepend(banner);
   }
   banner.hidden = !requests.length;
-  banner.querySelector("span").textContent = `${requests.length} incoming file${requests.length === 1 ? "" : "s"} waiting for approval`;
+  banner.querySelector("span").textContent = `${requests.length} incoming request${requests.length === 1 ? "" : "s"} waiting for approval`;
   const list = $("#incomingRequestList"); list.replaceChildren();
   const dialog = $("#ov-incoming");
   if (!requests.length) { if (!dialog.hidden) closeModal(dialog); return; }
   const selected = requests.find((item) => item.id === dialog.dataset.requestId) || requests[0];
   dialog.dataset.requestId = selected.id;
-  $("#incomingFrom").textContent = `${selected.deviceName} wants to send a file`;
+  $("#incomingFrom").textContent = `${selected.deviceName} wants to send ${selected.batch ? `${selected.batch.count} files` : "a file"}`;
   $("#ov-incoming .device-ic use").setAttribute("href", `#${deviceIcon(selected)}`);
   $("#incomingSaveTo").textContent = runtimeState.settings.downloadDirectory;
   if (isNativeAndroid) {
@@ -645,7 +715,9 @@ function renderIncoming(requests = runtimeState.incomingRequests || [], autoOpen
   for (const item of requests) {
     const row = document.createElement("li");
     const choose = document.createElement("button"); choose.className = `incoming-choice ${item.id === selected.id ? "is-selected" : ""}`;
-    choose.textContent = `${item.fileName} · ${formatBytes(item.size)} · ${item.deviceName}`;
+    choose.textContent = (item.batch
+      ? [item.folder ? `${item.folder.split("/")[0]}/` : item.fileName, `${item.batch.count} files`, formatBytes(item.batch.size), item.deviceName]
+      : [item.folder ? `${item.folder}/${item.fileName}` : item.fileName, formatBytes(item.size), item.deviceName]).join(" · ");
     choose.addEventListener("click", () => { dialog.dataset.requestId = item.id; renderIncoming(); });
     row.appendChild(choose); list.appendChild(row);
   }
@@ -676,7 +748,7 @@ function renderHistory() {
       transfer.direction === "receive" ? "Received" : "Sent",
       formatBytes(transfer.size),
       transfer.speed ? `${formatBytes(transfer.speed)}/s` : "—",
-      transfer.status,
+      statusLabel(transfer.status),
       new Date(transfer.updatedAt || transfer.createdAt).toLocaleString(),
       "",
     ];
@@ -688,7 +760,7 @@ function renderHistory() {
         cell.textContent = "";
         const badge = document.createElement("span");
         badge.className = transfer.status === "completed" ? "badge badge-success" : transfer.status === "failed" ? "badge badge-error" : "badge badge-neutral";
-        badge.textContent = transfer.status;
+        badge.textContent = statusLabel(transfer.status);
         cell.appendChild(badge);
       }
       if (index === 7 && transfer.direction === "receive" && transfer.status === "completed") {
@@ -706,8 +778,8 @@ function renderHistory() {
     row.appendChild(cell);
     tbody.appendChild(row);
   }
-  const footer = $(".page[data-page='history'] .table-foot");
-  if (footer) footer.textContent = `${runtimeState.transfers.length} real transfer record${runtimeState.transfers.length === 1 ? "" : "s"}`;
+  const footer = $("#historyCount");
+  if (footer) footer.textContent = `${runtimeState.transfers.length} transfer record${runtimeState.transfers.length === 1 ? "" : "s"}`;
 }
 
 function renderDashboardActivity() {
@@ -730,7 +802,7 @@ function renderDashboardActivity() {
     if (transfer.direction === "receive" && transfer.status === "completed") body.appendChild(receivedFileActions(transfer));
     const badge = document.createElement("span");
     badge.className = transfer.status === "completed" ? "badge badge-success" : transfer.status === "failed" ? "badge badge-error" : "badge badge-neutral";
-    badge.textContent = transfer.status;
+    badge.textContent = statusLabel(transfer.status);
     item.append(icon, body, badge);
     list.appendChild(item);
   });
@@ -753,7 +825,7 @@ function updateStatusBar() {
     items[1].title = "Authenticated end-to-end encrypted transfers";
   }
   if (items[2]) items[2].textContent = `${active} transfer${active === 1 ? "" : "s"} in progress`;
-  if (items[3]) items[3].textContent = `v${runtimeState.version || "0.6.0"} · local-first`;
+  if (items[3]) items[3].textContent = `v${runtimeState.version || "—"} · local-first`;
 }
 
 function renderTrustedContacts() {
@@ -864,7 +936,7 @@ function renderSearchData() {
   })));
   addGroup("Transfers", runtimeState.transfers.slice(0, 20).map((transfer) => ({
     title: transfer.fileName,
-    subtitle: `${transfer.status} · ${transfer.deviceName} · ${formatBytes(transfer.size)}`,
+    subtitle: `${statusLabel(transfer.status)} · ${transfer.deviceName} · ${formatBytes(transfer.size)}`,
     icon: "i-swap",
     attributes: { navTo: "transfers" },
   })));
@@ -893,11 +965,11 @@ function renderStaticDataAsLive() {
   if (nearbyCount) nearbyCount.textContent = String(runtimeState.devices.length);
   const sharedCount = $(".nav-item[data-nav='shared'] .nav-count");
   if (sharedCount) sharedCount.textContent = "0";
-  $(".brand-ver").textContent = runtimeState.version || "0.6.0";
+  $(".brand-ver").textContent = runtimeState.version || "—";
   $("#netChip").lastChild.textContent = "Local LAN";
   if (!window.renderDropSyncNotifications) { $("#bellBadge").style.display = "none"; $("#notifList").replaceChildren(createEmpty("No runtime notifications.")); }
   $$(".qa-tile").forEach((button) => {
-    const supported = ["Send Files", "Send Text", "Share Clipboard", "Pair Device"].includes(button.textContent.trim()) || (button.textContent.trim() === "Receive Files" && runtimeState.capabilities?.transferReceive !== false);
+    const supported = ["Send Files", "Send Text", "Share Clipboard", "Pair Device"].includes(sourceText(button).trim()) || (sourceText(button).trim() === "Receive Files" && runtimeState.capabilities?.transferReceive !== false);
     button.disabled = !supported;
     if (!supported) button.title = "Not enabled in the local file-transfer build";
   });
@@ -933,7 +1005,7 @@ function renderStaticDataAsLive() {
   if (dashNetwork) {
     const name = dashNetwork.querySelector(".net-name");
     const meta = dashNetwork.querySelector(".net-meta");
-    if (name) name.textContent = "Local network service";
+    if (name) name.textContent = "Local network";
     if (meta) meta.textContent = `${runtimeState.devices.length} discovered peer${runtimeState.devices.length === 1 ? "" : "s"} · signed announcements`;
     const specs = $$("dd", dashNetwork.closest(".card"));
     if (specs[0]) specs[0].textContent = runtimeState.self.addresses[0] || "127.0.0.1";
@@ -968,7 +1040,7 @@ function renderStaticDataAsLive() {
       const meta = document.createElement("p"); meta.className = "muted"; meta.textContent = `${formatBytes(t.size)} · ${t.deviceName}`;
       const status = document.createElement("p"); status.className = "saved-location"; status.textContent = savedLocation(t); status.title = status.textContent;
       card.dataset.receivedName = t.fileName.toLocaleLowerCase();
-      const query = $("[aria-label='Filter shared items']")?.value.trim().toLocaleLowerCase() || "";
+      const query = $("#sharedFilter")?.value.trim().toLocaleLowerCase() || "";
       card.hidden = Boolean(query && !card.dataset.receivedName.includes(query));
       const preview = document.createElement("div"); preview.className = "received-preview"; preview.appendChild(svgIcon("i-file"));
       if (/\.(png|jpe?g|webp)$/i.test(t.fileName)) { const image = document.createElement("img"); image.alt = ""; image.decoding = "async"; preview.appendChild(image); window.loadDropSyncPreview?.(image, t); }
@@ -1122,6 +1194,20 @@ async function pairSelectedDevice() {
   toast("Device paired securely", `${result.trusted.name} · ${result.trusted.fingerprint}`, "success");
 }
 
+// Called with the text of a scanned QR code.
+window.pairFromScannedCode = async (link) => {
+  toast("Pairing…", "Checking the other device's identity", "info", 2500);
+  try {
+    const result = await apiRequest("/api/pair", { method: "POST", body: { link } });
+    const data = await apiRequest("/api/bootstrap");
+    runtimeState.devices = data.devices; runtimeState.trustedDevices = data.trustedDevices;
+    if (!$("#ov-pairing").hidden) closeModal($("#ov-pairing"));
+    renderDevices();
+    toast("Device paired securely", `${result.trusted.name} · ${result.trusted.fingerprint}`, "success");
+  } catch (error) { toast("Pairing failed", error.message, "error"); }
+};
+$("#pairScan").addEventListener("click", () => window.DropSyncAndroid.scanCode());
+
 async function findManualDevice() {
   const input = $("#manualPeerAddress");
   const button = $("#manualPeerConnect");
@@ -1154,6 +1240,8 @@ function settingKey(label) {
   return String(label).toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 80);
 }
 
+// Kept by Windows itself, so the switches always show the real state.
+const INTEGRATION_SETTINGS = { "start-with-the-computer": "openAtLogin", "show-in-the-right-click-menu": "explorerMenu" };
 const REAL_SETTINGS = {
   "device-name": "deviceName", "phone-name": "deviceName", "automatically-discover-devices": "discoveryEnabled",
   "ask-before-receiving-files": "requireIncomingApproval", "allow-executable-files": "allowExecutableFiles",
@@ -1167,12 +1255,17 @@ const REAL_SETTINGS = {
 
 function hydrateSettingsControls() {
   if (!runtimeState.settings) return;
+  if (isNativeDesktop && !runtimeState.integration && !runtimeState.unavailable && $("#settingsPane [data-label='Start with the computer']")) {
+    runtimeState.integration = {};
+    apiRequest("/api/desktop/integration").then((state) => { runtimeState.integration = state; hydrateSettingsControls(); }).catch(() => { runtimeState.integration = null; });
+  }
   $$("#settingsPane .set-row").forEach((row) => {
-    const label = row.querySelector(".set-row-text p")?.textContent || "";
+    const label = row.dataset.label || "";
     const key = settingKey(label);
     row.dataset.settingKey = key;
     let value = runtimeState.settings.ui?.[key];
     if (REAL_SETTINGS[key]) value = runtimeState.settings[REAL_SETTINGS[key]];
+    if (INTEGRATION_SETTINGS[key]) value = runtimeState.integration?.[INTEGRATION_SETTINGS[key]] === true;
     if (key === "maximum-file-size-mib") value = (runtimeState.settings.maxIncomingFileBytes || 10 * 1024 ** 3) / 1024 ** 2;
     if (key === "key-storage") row.querySelector(".setting-status").textContent = runtimeState.vault?.provider || runtimeState.settings.keyStorage || "Set a vault passphrase to protect local records";
     if (key === "device-name") value = runtimeState.settings.deviceName;
@@ -1209,6 +1302,12 @@ function persistSetting(row, value) {
   if (runtimeState.unavailable) return;
   const key = row.dataset.settingKey;
   if (!key) return;
+  if (INTEGRATION_SETTINGS[key]) {
+    apiRequest("/api/desktop/integration", { method: "PUT", body: { [INTEGRATION_SETTINGS[key]]: Boolean(value) } })
+      .then((state) => { runtimeState.integration = state; toast("Settings saved", "Stored locally on this device", "success", 1600); })
+      .catch((error) => toast("Settings were not saved", error.message, "error")).finally(hydrateSettingsControls);
+    return;
+  }
   const pending = runtimeState.pendingSettingsPatch;
   pending.ui[key] = value;
   if (REAL_SETTINGS[key]) {
@@ -1253,6 +1352,14 @@ function connectEvents() {
   source.addEventListener("incoming", async (event) => {
     renderIncoming(JSON.parse(event.data), true);
     const result = await apiRequest("/api/transfers"); runtimeState.transfers = result.transfers; renderTransfers();
+  });
+  source.addEventListener("staged", (event) => {
+    const { busy, error, stagedFiles } = JSON.parse(event.data);
+    if (busy) { uploading++; toast("Preparing files", "The send window opens when they are ready", "info"); return; }
+    uploading = Math.max(0, uploading - 1);
+    runtimeState.stagedFiles = stagedFiles; renderStagedFiles();
+    if (error) toast("Some files could not be prepared", error, "error");
+    if (stagedFiles.length && $("#ov-send").hidden) openSend({});
   });
   source.addEventListener("settings", (event) => { runtimeState.settings = JSON.parse(event.data); window.syncDropSyncDesktopSetup?.(); });
   source.addEventListener("notification", (event) => { runtimeState.notifications = [JSON.parse(event.data), ...(runtimeState.notifications || [])].slice(0, 100); window.renderDropSyncNotifications?.(); });
@@ -1350,6 +1457,13 @@ document.addEventListener("click", async (event) => {
   }
   const removeTrusted = event.target.closest("[data-remove-trusted]");
   if (removeTrusted) {
+    const armed = runtimeState.removing;
+    if (armed?.deviceId !== removeTrusted.dataset.removeTrusted || Date.now() - armed.at > 6000) {
+      runtimeState.removing = { deviceId: removeTrusted.dataset.removeTrusted, at: Date.now() };
+      toast("Remove trust?", "Press the button again to unpair this device", "warning", 5000);
+      return;
+    }
+    runtimeState.removing = null;
     try {
       await apiRequest(`/api/trusted/${removeTrusted.dataset.removeTrusted}`, { method: "DELETE" });
       runtimeState.trustedDevices = runtimeState.trustedDevices.filter((item) => item.deviceId !== removeTrusted.dataset.removeTrusted);
@@ -1370,7 +1484,7 @@ document.addEventListener("click", async (event) => {
     const min = Number(stepper.dataset.min) || 0;
     const max = Number(stepper.dataset.max) || 999;
     const next = Math.max(min, Math.min(max, current + (stepButton === stepper.firstElementChild ? -1 : 1)));
-    valueNode.textContent = `${next}${row.querySelector(".set-row-text p")?.textContent === "Font size" ? " px" : ""}`;
+    valueNode.textContent = `${next}${row.dataset.label === "Font size" ? " px" : ""}`;
     persistSetting(row, next);
     return;
   }
@@ -1385,6 +1499,18 @@ document.addEventListener("click", async (event) => {
   }
 });
 
+document.addEventListener("change", async (event) => {
+  if (!event.target.matches("[data-incoming-rule]")) return;
+  const select = event.target, id = select.dataset.incomingRule, device = runtimeState.devices.find((item) => item.deviceId === id);
+  select.disabled = true;
+  try {
+    const result = await apiRequest(`/api/trusted/${id}`, { method: "PUT", body: { incoming: select.value } });
+    if (device) device.incoming = result.incoming;
+    toast("Device permission saved", device?.name || "", "success", 2000);
+  } catch (error) { toast("Permission was not saved", error.message, "error"); }
+  finally { select.blur(); renderDevices(); }
+});
+
 document.addEventListener("change", (event) => {
   const row = event.target.closest("#settingsPane .set-row");
   if (!row) return;
@@ -1392,7 +1518,7 @@ document.addEventListener("change", (event) => {
 });
 
 document.addEventListener("input", (event) => {
-  if (!event.target.matches("[aria-label='Filter shared items']")) return;
+  if (!event.target.matches("#sharedFilter")) return;
   const query = event.target.value.trim().toLocaleLowerCase();
   $$("[data-received-name]").forEach((card) => { card.hidden = !card.dataset.receivedName.includes(query); });
 });
@@ -1414,7 +1540,8 @@ $("#dropzone").addEventListener("dragover", (event) => event.preventDefault());
 $("#dropzone").addEventListener("drop", (event) => {
   event.preventDefault();
   event.stopPropagation();
-  uploadSelectedFiles(event.dataTransfer.files).catch((error) => toast("File staging failed", error.message, "error"));
+  dragDepth = 0; dragOverlay.hidden = true; $("#dropzone").classList.remove("is-dragover");
+  receiveDroppedFiles(event.dataTransfer);
 });
 
 async function initializeRuntime() {

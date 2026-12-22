@@ -5,6 +5,8 @@ const fs = require("node:fs");
 const crypto = require("node:crypto");
 const { DesktopUpdater } = require("./updater");
 const { unlockDesktopVault } = require("./vault");
+const { DesktopIntegration, sentPaths } = require("./integration");
+const { translate } = require("../i18n");
 const { dataDirectory } = require("../src/data-directory");
 
 let service;
@@ -14,6 +16,54 @@ let tray;
 let keepRunning = true;
 let sleepBlocker;
 let clipboardEnabled = false;
+let language = "System";
+let pageReady = false;
+let sendPaths = [];
+let sendTimer;
+const incomingNotices = new Map();
+const say = (text) => language === "Türkçe" || (language !== "English" && /^tr\b/i.test(app.getLocale())) ? translate(text) : text;
+function showWindow() { if (!mainWindow) return; if (mainWindow.isMinimized()) mainWindow.restore(); mainWindow.show(); mainWindow.focus(); }
+function buildTrayMenu() {
+  if (!tray) return;
+  tray.setToolTip(`DropSync · ${say("paired device sharing")}`);
+  tray.setContextMenu(Menu.buildFromTemplate([{ label: say("Open DropSync"), click: showWindow }, { type: "separator" }, { label: say("Quit DropSync"), click: () => { shuttingDown = true; app.quit(); } }]));
+}
+// Explorer starts the program once per selected file; they are collected into one send.
+function queueSend(paths) {
+  if (!paths.length) return;
+  sendPaths.push(...paths);
+  clearTimeout(sendTimer);
+  sendTimer = setTimeout(async () => {
+    for (let i = 0; i < 100 && !pageReady; i++) await new Promise((resolve) => setTimeout(resolve, 200));
+    if (!pageReady) return;
+    // The send window opens from an event, so the page must be listening first.
+    for (let i = 0; i < 50; i++) {
+      if (await mainWindow.webContents.executeJavaScript("runtimeState.eventSource?.readyState === 1").catch(() => false)) break;
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+    showWindow();
+    service.postMessage({ type: "import-paths", paths: sendPaths.splice(0, 500) });
+  }, 700);
+}
+function showNotification(message) {
+  if (smokeTest || !Notification.isSupported()) return;
+  const incoming = message.kind === "incoming" && message.transferId;
+  const notification = new Notification({
+    title: say(message.title), body: say(message.body),
+    ...(incoming ? { actions: [{ type: "button", text: say("Accept") }, { type: "button", text: say("Decline") }], timeoutType: "never" } : {}),
+  });
+  notification.on("click", showWindow);
+  if (incoming) {
+    notification.on("action", (event, index) => {
+      const chosen = event?.actionIndex ?? index;
+      if (chosen !== 0 && chosen !== 1) return showWindow();
+      service.postMessage({ type: "incoming-decision", id: message.transferId, accept: chosen === 0 });
+    });
+    notification.on("failed", showWindow);
+    incomingNotices.set(message.transferId, notification);
+  }
+  notification.show();
+}
 function trayIcon() {
   // Platform-neutral bitmap: two sharing arrows, drawn through Electron's image API.
   const size = 32, pixels = Buffer.alloc(size * size * 4);
@@ -39,9 +89,15 @@ function smokeLog(value) {
   fs.appendFileSync(path.join(app.getPath("userData"), "smoke.log"), `${value}\n`);
 }
 smokeLog("main started");
-if (!app.requestSingleInstanceLock()) app.quit();
+if (smokeTest) app.commandLine.appendSwitch("lang", "en-US");
+if (process.platform === "win32") app.setAppUserModelId("com.dropsync.desktop");
+if (!app.requestSingleInstanceLock({ send: sentPaths(process.argv), hidden: process.argv.includes("--hidden") })) app.quit();
 else {
-  app.on("second-instance", () => { mainWindow?.show(); mainWindow?.focus(); });
+  app.on("second-instance", (_event, _argv, _directory, data) => {
+    if (Array.isArray(data?.send) && data.send.length) queueSend(data.send.filter((item) => typeof item === "string"));
+    else if (!data?.hidden) showWindow();
+  });
+  queueSend(sentPaths(process.argv));
   app.whenReady().then(async () => {
     const port = Number(process.env.DROPSYNC_PORT || 47821);
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid DropSync port");
@@ -51,6 +107,7 @@ else {
     const localRequest = { headers: { "X-DropSync-Window": windowKey } };
     const unlocked = await unlockDesktopVault(directory, safeStorage);
     const updater = new DesktopUpdater({ app, shell });
+    const integration = new DesktopIntegration({ app, shell, label: () => say("Send with DropSync") });
     if (!smokeTest) updater.start();
     smokeLog("app ready");
     delete process.env.DROPSYNC_VAULT_PASSPHRASE;
@@ -67,12 +124,23 @@ else {
       if (message.type === "runtime-state") {
         keepRunning = message.keepRunning !== false;
         clipboardEnabled = message.clipboardEnabled === true;
+        if (typeof message.language === "string" && message.language !== language) { language = message.language; buildTrayMenu(); }
         if ((message.active > 0 || message.keepAwake) && sleepBlocker === undefined) sleepBlocker = powerSaveBlocker.start("prevent-app-suspension");
         else if (!message.active && !message.keepAwake && sleepBlocker !== undefined) { powerSaveBlocker.stop(sleepBlocker); sleepBlocker = undefined; }
         return;
       }
       if (message.type === "notification") {
-        if (!smokeTest && Notification.isSupported()) { const notification = new Notification({ title: message.title, body: message.body }); notification.on("click", () => { mainWindow?.show(); mainWindow?.focus(); }); notification.show(); }
+        showNotification(message);
+        return;
+      }
+      if (message.type === "incoming-ids") {
+        for (const [id, notification] of incomingNotices) if (!message.ids.includes(id)) { incomingNotices.delete(id); notification.close(); }
+        return;
+      }
+      if (message.type === "integration") {
+        integration.request(message.change).then(
+          (result) => service.postMessage({ type: "integration-result", requestId: message.requestId, result }),
+          (error) => service.postMessage({ type: "integration-result", requestId: message.requestId, error: error.message }));
         return;
       }
       if (message.type === "update-action") {
@@ -82,7 +150,12 @@ else {
         return;
       }
       if (message.type === "incoming-pending") {
-        if (!smokeTest && mainWindow) { if (mainWindow.isMinimized()) mainWindow.restore(); mainWindow.show(); mainWindow.flashFrame(true); }
+        // A notification with Accept and Decline is enough; without one the window must ask.
+        if (!smokeTest) setTimeout(() => {
+          if (!mainWindow) return;
+          if (!incomingNotices.size) showWindow();
+          mainWindow.flashFrame(true);
+        }, 400);
         return;
       }
       if (message.type === "file-action") {
@@ -113,16 +186,15 @@ else {
         webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true },
       });
       if (!smokeTest) {
-        tray = new Tray(trayIcon()); tray.setToolTip("DropSync · paired device sharing");
-        tray.setContextMenu(Menu.buildFromTemplate([{ label: "Open DropSync", click: () => { mainWindow.show(); mainWindow.focus(); } }, { type: "separator" }, { label: "Quit DropSync", click: () => { shuttingDown = true; app.quit(); } }]));
-        tray.on("double-click", () => { mainWindow.show(); mainWindow.focus(); });
+        tray = new Tray(trayIcon()); buildTrayMenu();
+        tray.on("double-click", showWindow);
         mainWindow.on("close", (event) => { if (!shuttingDown && keepRunning) { event.preventDefault(); mainWindow.hide(); } });
       }
       mainWindow.webContents.session.webRequest.onBeforeSendHeaders({ urls: [`${origin}/api/*`] }, (details, callback) => {
         const own = details.webContentsId === mainWindow.webContents.id;
         callback({ requestHeaders: own ? { ...details.requestHeaders, ...localRequest.headers } : details.requestHeaders });
       });
-      mainWindow.webContents.setUserAgent(mainWindow.webContents.getUserAgent() + " DropSyncDesktop/0.7.0");
+      mainWindow.webContents.setUserAgent(mainWindow.webContents.getUserAgent() + ` DropSyncDesktop/${app.getVersion()}`);
       const openExternal = (value) => {
         try {
           const target = new URL(value);
@@ -141,7 +213,8 @@ else {
       mainWindow.webContents.session.setPermissionCheckHandler(() => false);
       mainWindow.webContents.on("did-fail-load", (_event, code, description) => smokeLog(`load failed ${code} ${description}`));
       mainWindow.webContents.on("render-process-gone", (_event, details) => smokeLog(`renderer gone ${JSON.stringify(details)}`));
-      mainWindow.once("ready-to-show", () => { if (!smokeTest) mainWindow.show(); });
+      mainWindow.once("ready-to-show", () => { if (!smokeTest && !process.argv.includes("--hidden")) mainWindow.show(); });
+      mainWindow.webContents.once("did-finish-load", () => { pageReady = true; });
       if (smokeTest) mainWindow.webContents.once("did-finish-load", async () => {
         smokeLog("page loaded");
         try {

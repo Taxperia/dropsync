@@ -27,7 +27,7 @@ async function nativeSender(page, { coldShare = false, paired = true } = {}) {
           else if (path === "/api/import/ack") { state.importState.pending = false; result = { ok: true }; }
           else if (path === "/api/transfers/send") {
             const body = JSON.parse(encoded); window.nativeSendCalls.push(body);
-            if (!peer.trusted || !peer.online || body.deviceId !== peer.deviceId || !body.fileIds.length) result = { __error: "Pair an online device first" };
+            if (!peer.trusted || !peer.online || body.deviceIds?.join() !== peer.deviceId || !body.fileIds.length) result = { __error: "Pair an online device first" };
             else {
               const transfer = { id: "e".repeat(32), direction: "send", deviceId: peer.deviceId, deviceName: peer.name,
                 fileName: state.stagedFiles[0].name, size: state.stagedFiles[0].size, bytesTransferred: 0, status: "connecting", progress: 0,

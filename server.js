@@ -103,7 +103,7 @@ function broadcast(type, data) {
   }
   if (type === "notification" && store.settings.notificationsEnabled) process.parentPort?.postMessage({ type: "notification", title: data.title, body: data.message, kind: data.kind, transferId: data.transferId });
   if (type === "incoming") process.parentPort?.postMessage({ type: "incoming-ids", ids: data.map((item) => item.id) });
-  if (["transfer", "settings"].includes(type)) process.parentPort?.postMessage({ type: "runtime-state", active: [...transfers.active.values()].filter((item) => ["connecting", "sending", "receiving", "scanning", "publishing", "retrying", "awaiting-acceptance"].includes(item.status)).length, keepRunning: store.settings.keepRunningInBackground, clipboardEnabled: store.settings.clipboardEnabled, keepAwake: store.settings.keepAwakeWhileSharing && store.settings.receivingEnabled });
+  if (["transfer", "settings"].includes(type)) process.parentPort?.postMessage({ type: "runtime-state", active: [...transfers.active.values()].filter((item) => ["connecting", "sending", "receiving", "scanning", "publishing", "retrying", "awaiting-acceptance"].includes(item.status)).length, keepRunning: store.settings.keepRunningInBackground, clipboardEnabled: store.settings.clipboardEnabled, language: store.settings.ui?.language || "System", keepAwake: store.settings.keepAwakeWhileSharing && store.settings.receivingEnabled });
 }
 
 const desktopActions = new Map();
@@ -865,7 +865,7 @@ server.listen(PORT, HOST, () => {
   if (store.settings.discoveryEnabled) discovery.start();
   refreshManualPeers();
   process.parentPort?.postMessage({ type: "ready", port: serverPort });
-  process.parentPort?.postMessage({ type: "runtime-state", active: 0, keepRunning: store.settings.keepRunningInBackground, clipboardEnabled: store.settings.clipboardEnabled, keepAwake: store.settings.keepAwakeWhileSharing && store.settings.receivingEnabled });
+  process.parentPort?.postMessage({ type: "runtime-state", active: 0, keepRunning: store.settings.keepRunningInBackground, clipboardEnabled: store.settings.clipboardEnabled, language: store.settings.ui?.language || "System", keepAwake: store.settings.keepAwakeWhileSharing && store.settings.receivingEnabled });
   console.log(`DropSync is running at http://127.0.0.1:${serverPort}`);
   console.log(`Device: ${store.settings.deviceName} (${fingerprint(store.identity.signingPublicKey)})`);
 });
