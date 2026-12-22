@@ -21,6 +21,19 @@ assert.ok(bcJar, "Build the Android app first to cache Bouncy Castle.");
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), "dropsync-android-transfer-"));
 const executable = (name) => process.env.JAVA_HOME ? path.join(process.env.JAVA_HOME, "bin", name + (process.platform === "win32" ? ".exe" : "")) : name;
 
+let fixtures = 0;
+function sendFromJava(config) {
+  const fixture = path.join(temp, `fixture-${++fixtures}.json`); fs.writeFileSync(fixture, JSON.stringify(config));
+  return new Promise((resolve, reject) => {
+    const child = spawn(executable("java"), ["-Dfile.encoding=UTF-8", "-Dstdout.encoding=UTF-8", "-cp", [temp, bcJar].join(path.delimiter), "com.dropsync.app.TransferInterop", fixture], { windowsHide: true });
+    let output = "", errors = "";
+    const timeout = setTimeout(() => { child.kill(); reject(new Error("Java sender timed out")); }, 30_000);
+    child.stdout.on("data", (chunk) => { output += chunk; }); child.stderr.on("data", (chunk) => { errors += chunk; });
+    child.on("error", (error) => { clearTimeout(timeout); reject(error); });
+    child.on("exit", (code) => { clearTimeout(timeout); try { assert.equal(code, 0, errors); resolve(JSON.parse(output)); } catch (error) { reject(error); } });
+  });
+}
+
 async function main() {
   const sources = [];
   for (const name of fs.readdirSync(sourceRoot).filter((name) => name.endsWith(".java"))) {
@@ -47,7 +60,6 @@ async function main() {
         senderId: sender.deviceId, recipientId: store.identity.deviceId, exchangeKey: store.identity.exchangePublicKey,
         seed: crypto.createPrivateKey(negative === "signature" ? createIdentity().signingPrivateKey : sender.signingPrivateKey).export({ format: "jwk" }).d,
         pauseFirst: name === "video.bin" };
-      const fixture = path.join(temp, "fixture.json"); fs.writeFileSync(fixture, JSON.stringify(config));
       let observedApproval = false;
       const approvalTimer = setInterval(() => {
         if (!manager.approvals.list().some((item) => item.id === id)) return;
@@ -57,14 +69,7 @@ async function main() {
         manager.approvals.decide(id, negative !== "decline");
       }, 50);
       let result;
-      try { result = await new Promise((resolve, reject) => {
-        const child = spawn(executable("java"), ["-Dfile.encoding=UTF-8", "-Dstdout.encoding=UTF-8", "-cp", [temp, bcJar].join(path.delimiter), "com.dropsync.app.TransferInterop", fixture], { windowsHide: true });
-        let output = "", errors = "";
-        const timeout = setTimeout(() => { child.kill(); reject(new Error("Java sender timed out")); }, 30_000);
-        child.stdout.on("data", (chunk) => { output += chunk; }); child.stderr.on("data", (chunk) => { errors += chunk; });
-        child.on("error", (error) => { clearTimeout(timeout); reject(error); });
-        child.on("exit", (code) => { clearTimeout(timeout); try { assert.equal(code, 0, errors); resolve(JSON.parse(output)); } catch (error) { reject(error); } });
-      }); } finally { clearInterval(approvalTimer); }
+      try { result = await sendFromJava(config); } finally { clearInterval(approvalTimer); }
       assert.equal(observedApproval, negative !== "signature");
       if (negative) {
         assert.equal(result.ok, false, `${name} must be rejected`);
@@ -79,6 +84,40 @@ async function main() {
         console.log(`Java → Node: ${name} (${size} bytes), AES-GCM stream and SHA-256 verified.`);
       }
     }
+    const base = { port: server.address().port, senderId: sender.deviceId, recipientId: store.identity.deviceId, exchangeKey: store.identity.exchangePublicKey,
+      seed: crypto.createPrivateKey(sender.signingPrivateKey).export({ format: "jwk" }).d };
+    const prepare = (name, size) => {
+      const contents = crypto.randomBytes(size), file = path.join(temp, crypto.randomUUID() + ".bin"); fs.writeFileSync(file, contents);
+      return { contents, config: { ...base, file, name, size, sha256: crypto.createHash("sha256").update(contents).digest("hex") } };
+    };
+
+    // One decision accepts a folder, and only the announced number of files.
+    const files = [prepare("one.txt", 1000), prepare("two.txt", 300_000), prepare("extra.txt", 1000)];
+    const batch = { id: crypto.randomUUID(), count: 2, size: 301_000 };
+    let decisions = 0;
+    const accept = setInterval(() => { for (const item of manager.approvals.list()) { assert.deepEqual(item.batch, { count: 2, size: 301_000 }); assert.equal(item.folder, "Tatil/2026"); decisions++; manager.decideIncoming(item.id, decisions === 1); } }, 50);
+    const results = [];
+    for (const { config } of files) results.push(await sendFromJava({ ...config, id: crypto.randomUUID(), folder: "Tatil/2026", batch }));
+    clearInterval(accept);
+    assert.deepEqual(results.map((result) => result.ok), [true, true, false]); assert.equal(decisions, 2);
+    for (const { config, contents } of files.slice(0, 2)) assert.deepEqual(fs.readFileSync(path.join(store.settings.downloadDirectory, "Tatil", "2026", config.name)), contents);
+    console.log("Java → Node: a folder needed one decision; a file beyond the announced batch was asked for again and declined.");
+
+    // A lost connection continues from the last verified part with a new wire identity.
+    store.setIncomingRule(sender.deviceId, "auto");
+    const long = prepare("long.bin", 1_500_000), operationId = crypto.randomUUID();
+    const lost = await sendFromJava({ ...long.config, id: crypto.randomUUID(), operationId, dropAfter: 800_000 });
+    assert.equal(lost.ok, false);
+    for (let i = 0; i < 50 && manager.receiveJobs.size; i++) await new Promise((resolve) => setTimeout(resolve, 50));
+    const continued = await sendFromJava({ ...long.config, id: crypto.randomUUID(), operationId });
+    assert.equal(continued.ok, true, continued.error); assert.ok(continued.resumed >= 262_144, `resumed from ${continued.resumed}`);
+    assert.deepEqual(fs.readFileSync(path.join(store.settings.downloadDirectory, "long.bin")), long.contents);
+    console.log(`Java → Node: an interrupted file continued from byte ${continued.resumed} and matched its SHA-256.`);
+
+    store.setIncomingRule(sender.deviceId, "block");
+    const blocked = prepare("blocked.txt", 10);
+    assert.equal((await sendFromJava({ ...blocked.config, id: crypto.randomUUID() })).ok, false);
+    console.log("Java → Node: a blocked device cannot send.");
   } finally { server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)); }
 }
 

@@ -13,6 +13,8 @@ const escapeHTML = (value) => String(value ?? "").replace(/[&<>'"]/g, (char) => 
 let realRuntimeActive = true;
 const isNativeAndroid = typeof window.DropSyncAndroid !== "undefined";
 const isNativeDesktop = navigator.userAgent.includes("DropSyncDesktop/");
+// Turkish text is applied to the page by i18n.js; code always compares the English source.
+const sourceText = (element) => window.DropSyncI18n ? window.DropSyncI18n.source(element) : element?.textContent || "";
 
 /* ---------------- Toasts ---------------- */
 const toastIcons = {
@@ -548,18 +550,6 @@ function makeTransferRow({ name, dirHTML, total, tone, icon, rate = 7 }) {
 let sendMode = "files";
 function sendStep(n) {
   $$("#ov-send .send-step").forEach((s) => s.classList.toggle("is-active", s.dataset.step === String(n)));
-  if (n === 2) {
-    const sel = $("#sendDeviceList .send-device.is-selected");
-    const name = sel?.dataset.name || sel?.dataset.device || "Device";
-    const icon = sel?.dataset.icon || "i-phone";
-    $("#confirmDevName").textContent = "Sending to " + name;
-    const safeIcon = /^i-[a-z0-9-]+$/.test(icon) ? icon : "i-laptop";
-    $("#confirmDevIcon").innerHTML = `<use href="#${safeIcon}"/>`;
-    const modeNote = { text: "Text snippet · instant", link: "Link · instant", folder: "Folder · 1 item" }[sendMode];
-    if (modeNote && sendMode !== "files") {
-      $("#confirmDevName").textContent = "Sending to " + name;
-    }
-  }
 }
 function openSend({ device, mode } = {}) {
   sendMode = mode || "files";
@@ -571,20 +561,20 @@ function openSend({ device, mode } = {}) {
   if (device !== undefined) {
     $$("#sendDeviceList .send-device").forEach((d) => d.classList.toggle("is-selected", d.dataset.device === device));
   }
-  if (!$("#sendDeviceList .send-device.is-selected")) {
-    $("#sendDeviceList .send-device")?.classList.add("is-selected");
-  }
+  // With several devices online the choice is always the user's.
+  const choices = $$("#sendDeviceList .send-device");
+  if (choices.length === 1) choices[0].classList.add("is-selected");
+  choices.forEach((item) => item.setAttribute("aria-pressed", String(item.classList.contains("is-selected"))));
   if (device && !realRuntimeActive) { sendStep(2); $("#ov-send .modal-head h3").textContent = "Confirm transfer"; }
   else sendStep(1);
 }
 $("#sendDeviceList").addEventListener("click", (e) => {
   const d = e.target.closest(".send-device");
   if (!d) return;
-  $$("#sendDeviceList .send-device").forEach((x) => x.classList.remove("is-selected"));
-  d.classList.add("is-selected");
+  d.setAttribute("aria-pressed", String(d.classList.toggle("is-selected")));
 });
 $("#chooseFiles").addEventListener("click", () => (realRuntimeActive || isNativeAndroid) ? $("#fileInput").click() : toast("File picker", "Start the local DropSync service to choose files", "info", 2400));
-$("#chooseFolder").addEventListener("click", () => (realRuntimeActive || isNativeAndroid) ? $("#folderInput").click() : toast("Folder picker", "Start the local DropSync service to choose a folder", "info", 2400));
+$("#chooseFolder").addEventListener("click", () => isNativeAndroid && window.DropSyncAndroid.chooseFolder ? window.DropSyncAndroid.chooseFolder() : (realRuntimeActive || isNativeAndroid) ? $("#folderInput").click() : toast("Folder picker", "Start the local DropSync service to choose a folder", "info", 2400));
 
 let nativePickedFiles = [];
 function nativeFileSize(bytes) {
@@ -663,7 +653,8 @@ $("#startTransfer").addEventListener("click", () => {
 let pairTimer = null, pairCountdown = 300;
 async function startPairing() {
   pairCountdown = 300;
-  stopPairing();
+  stopPairing(); showPairQr(null);
+  $("#pairScan").hidden = !(isNativeAndroid && window.DropSyncAndroid.canScanCodes?.());
   $(".pairing-code .code").textContent = realRuntimeActive ? "------" : "482-917";
   if (realRuntimeActive && !runtimeState.pendingPairDeviceId) {
     $("#pairTarget").hidden = true;
@@ -683,6 +674,7 @@ async function startPairing() {
       $("#pairSelfFingerprint").textContent = session.self?.fingerprint || "—";
       $(".pairing-code .code").textContent = session.code.replace(/(\d{3})(\d{3})/, "$1-$2");
       pairCountdown = Math.max(0, Math.ceil((session.expiresAt - Date.now()) / 1000));
+      showPairQr(session.link);
     } catch (error) {
       toast("Pairing unavailable", error.message, "error");
     }
@@ -694,8 +686,13 @@ async function startPairing() {
     const m = Math.floor(pairCountdown / 60), s = String(pairCountdown % 60).padStart(2, "0");
     const el = $("#pairCountdown");
     if (el) el.textContent = `${m}:${s}`;
-    if (pairCountdown === 0) stopPairing();
+    if (pairCountdown === 0) { stopPairing(); showPairQr(null); }
   }, 1000);
+}
+function showPairQr(link) {
+  const holder = $("#pairQr");
+  holder.replaceChildren(); holder.hidden = !link;
+  if (link) holder.appendChild(window.DropSyncQr.svg(link));
 }
 function stopPairing() { clearInterval(pairTimer); }
 $("#copyCode").addEventListener("click", () => copyText($(".pairing-code .code").textContent.replace(/\D/g, "")));
@@ -842,28 +839,6 @@ $("#clearCache")?.addEventListener("click", (e) => {
   }, 1000);
 });
 
-/* ---------------- Network test ---------------- */
-$("#runTest")?.addEventListener("click", () => {
-  const box = $("#testResult"), bar = $("#testResult .progress-fill"), note = $("#testNote");
-  box.hidden = false;
-  let p = 0;
-  const stages = ["Measuring latency…", "Testing throughput…", "Verifying discovery…", "Complete"];
-  const iv = setInterval(() => {
-    p += 4;
-    bar.style.width = Math.min(100, p) + "%";
-    note.textContent = stages[Math.min(stages.length - 1, Math.floor(p / 28))];
-    if (p >= 100) {
-      clearInterval(iv);
-      note.innerHTML = `<span class="badge badge-success"><svg class="icon icon-xs"><use href="#i-check"/></svg>Healthy</span> 2 ms latency · 94 MB/s throughput · discovery active`;
-      toast("Connection test passed", "Everything looks healthy", "success");
-    }
-  }, 60);
-});
-$("#refreshNet")?.addEventListener("click", (e) => {
-  e.currentTarget.classList.add("is-loading");
-  setTimeout(() => { e.currentTarget.classList.remove("is-loading"); toast("Network refreshed", "7 devices discovered", "info"); }, 900);
-});
-
 /* ---------------- Notifications ---------------- */
 const bellBtn = $("#bellBtn"), notifPopover = $("#notifPopover");
 bellBtn.addEventListener("click", (e) => {
@@ -928,7 +903,7 @@ const qsOverlay = $("#ov-quicksend");
 const qsInput = $("#qsInput");
 function filterQS() {
   const q = qsInput.value.toLowerCase();
-  $$("#qsList .qs-item").forEach((it) => it.style.display = it.dataset.device.toLowerCase().includes(q) ? "" : "none");
+  $$("#qsList .qs-item").forEach((it) => it.style.display = it.dataset.name.toLowerCase().includes(q) ? "" : "none");
 }
 qsInput.addEventListener("input", filterQS);
 qsInput.addEventListener("keydown", (e) => {
@@ -943,7 +918,7 @@ $("#qsList").addEventListener("click", (e) => {
   if (!it) return;
   closeModal(qsOverlay);
   openSend({ device: it.dataset.device });
-  toast("Quick send", `Ready to send to ${it.dataset.device}`, "info", 2000);
+  toast("Quick send", `Ready to send to ${it.dataset.name}`, "info", 2000);
 });
 
 /* ---------------- Drag & drop overlay ---------------- */
@@ -964,8 +939,14 @@ window.addEventListener("drop", (e) => {
   e.preventDefault();
   dragDepth = 0;
   dragOverlay.hidden = true;
-  const dev = e.target.closest(".drag-device")?.dataset.device;
+  const dev = e.target.closest(".drag-device")?.dataset.realSendDevice;
   $("#dropzone")?.classList.remove("is-dragover");
+  if (realRuntimeActive) {
+    if (![...(e.dataTransfer?.types || [])].includes("Files")) return;
+    openSend(dev ? { device: dev } : {});
+    receiveDroppedFiles(e.dataTransfer);
+    return;
+  }
   if (dev) { openSend({ device: dev }); toast("Files ready", `Dropped for ${dev}`, "accent"); }
   else toast("Files received", "Choose a device to start the transfer", "accent");
 });
@@ -982,36 +963,37 @@ const S = [{ id: "general", icon: "i-gear", title: "General", desc: "Local devic
 
 function controlHTML(item) {
   const [type, label, desc, val, extra, effect] = item;
+  const row = `<div class="set-row" data-label="${escapeHTML(label)}">`;
   const text = `<div class="set-row-text"><p>${label}</p>${desc ? `<span>${desc}</span>` : ""}</div>`;
   switch (type) {
     case "toggle": {
       const fx = effect === "compact" ? ' data-effect="compact"' : effect === "reduced" ? ' data-effect="reduced"' : "";
-      return `<div class="set-row">${text}<div class="set-row-control"><button class="toggle ${val ? "is-on" : ""}"${fx} role="switch" aria-checked="${!!val}" aria-label="${label}"><i></i></button></div></div>`;
+      return `${row}${text}<div class="set-row-control"><button class="toggle ${val ? "is-on" : ""}"${fx} role="switch" aria-checked="${!!val}" aria-label="${label}"><i></i></button></div></div>`;
     }
     case "select":
-      return `<div class="set-row">${text}<div class="set-row-control"><div class="select"><select aria-label="${label}">${extra.map((o) => `<option ${o === val ? "selected" : ""}>${o}</option>`).join("")}</select><svg class="icon icon-xs"><use href="#i-chevron-down"/></svg></div></div></div>`;
+      return `${row}${text}<div class="set-row-control"><div class="select"><select aria-label="${label}">${extra.map((o) => `<option ${o === val ? "selected" : ""}>${o}</option>`).join("")}</select><svg class="icon icon-xs"><use href="#i-chevron-down"/></svg></div></div></div>`;
     case "text":
-      return `<div class="set-row">${text}<div class="set-row-control"><input class="input" style="width:200px" value="${escapeHTML(val)}" aria-label="${escapeHTML(label)}"></div></div>`;
+      return `${row}${text}<div class="set-row-control"><input class="input" style="width:200px" value="${escapeHTML(val)}" aria-label="${escapeHTML(label)}"></div></div>`;
     case "number":
-      return `<div class="set-row">${text}<div class="set-row-control"><input class="input setting-number" type="number" min="${extra[0]}" max="${extra[1]}" step="1" value="${escapeHTML(val)}" aria-label="${escapeHTML(label)}"></div></div>`;
+      return `${row}${text}<div class="set-row-control"><input class="input setting-number" type="number" min="${extra[0]}" max="${extra[1]}" step="1" value="${escapeHTML(val)}" aria-label="${escapeHTML(label)}"></div></div>`;
     case "action":
-      return `<div class="set-row">${text}<div class="set-row-control"><button class="btn btn-secondary btn-sm" data-feature-action="${escapeHTML(extra)}">${escapeHTML(val)}</button></div></div>`;
+      return `${row}${text}<div class="set-row-control"><button class="btn btn-secondary btn-sm" data-feature-action="${escapeHTML(extra)}">${escapeHTML(val)}</button></div></div>`;
     case "status":
-      return `<div class="set-row">${text}<div class="set-row-control setting-status">${escapeHTML(val)}</div></div>`;
+      return `${row}${text}<div class="set-row-control setting-status">${escapeHTML(val)}</div></div>`;
     case "path":
-      return `<div class="set-row">${text}<div class="set-row-control path-input"><input class="input mono" style="width:220px" value="${escapeHTML(val)}" aria-label="${escapeHTML(label)}"><button class="btn btn-ghost btn-sm" data-apply-path>Apply</button></div></div>`;
+      return `${row}${text}<div class="set-row-control path-input"><input class="input mono" style="width:220px" value="${escapeHTML(val)}" aria-label="${escapeHTML(label)}"><button class="btn btn-ghost btn-sm" data-apply-path>Apply</button></div></div>`;
     case "stepper":
-      return `<div class="set-row">${text}<div class="set-row-control"><div class="stepper" data-min="${extra?.[0] ?? 0}" data-max="${extra?.[1] ?? 999}"><button aria-label="decrease">−</button><span class="${effect === "font" ? "" : "mono"}">${val}${effect === "font" ? " px" : ""}</span><button aria-label="increase">+</button></div></div></div>`;
+      return `${row}${text}<div class="set-row-control"><div class="stepper" data-min="${extra?.[0] ?? 0}" data-max="${extra?.[1] ?? 999}"><button aria-label="decrease">−</button><span class="${effect === "font" ? "" : "mono"}">${val}${effect === "font" ? " px" : ""}</span><button aria-label="increase">+</button></div></div></div>`;
     case "range":
-      return `<div class="set-row">${text}<div class="set-row-control range"><input type="range" min="0" max="100" value="${val}"><span class="mono">${val}%</span></div></div>`;
+      return `${row}${text}<div class="set-row-control range"><input type="range" min="0" max="100" value="${val}"><span class="mono">${val}%</span></div></div>`;
     case "key":
-      return `<div class="set-row">${text}<div class="set-row-control key-capture">${val.map((k) => `<span class="kbd">${escapeHTML(k)}</span>`).join("")}<button class="btn btn-ghost btn-xs" style="margin-left:6px" disabled title="Global shortcut registration requires the future desktop shell">Change</button></div></div>`;
+      return `${row}${text}<div class="set-row-control key-capture">${val.map((k) => `<span class="kbd">${escapeHTML(k)}</span>`).join("")}<button class="btn btn-ghost btn-xs" style="margin-left:6px" disabled title="Global shortcut registration requires the future desktop shell">Change</button></div></div>`;
     case "button": {
       const danger = extra ? "" : "";
-      return `<div class="set-row">${text}<div class="set-row-control"><button class="btn ${extra ? "btn-danger-ghost" : "btn-secondary"} btn-sm" data-toast="${label}">${val}</button></div></div>`;
+      return `${row}${text}<div class="set-row-control"><button class="btn ${extra ? "btn-danger-ghost" : "btn-secondary"} btn-sm" data-toast="${label}">${val}</button></div></div>`;
     }
     case "swatch":
-      return `<div class="set-row">${text}<div class="set-row-control swatches">${SWATCHES.map(([n, c], i) => `<button class="swatch ${i === 0 ? "is-on" : ""}" data-swatch="${c}" title="${n}" aria-label="Accent ${n}" style="background:${c}"></button>`).join("")}</div></div>`;
+      return `${row}${text}<div class="set-row-control swatches">${SWATCHES.map(([n, c], i) => `<button class="swatch ${i === 0 ? "is-on" : ""}" data-swatch="${c}" title="${n}" aria-label="Accent ${n}" style="background:${c}"></button>`).join("")}</div></div>`;
     case "info":
       return `<p class="set-info"><svg class="icon"><use href="#i-shield-check"/></svg>${label}</p>`;
     default:

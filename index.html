@@ -106,7 +106,7 @@
     <div class="brand">
       <span class="brand-mark"><svg class="icon"><use href="#i-logo"/></svg></span>
       <span class="brand-name">DropSync</span>
-      <span class="brand-ver">0.7.0</span>
+      <span class="brand-ver">0.8.0</span>
     </div>
 
     <nav class="nav" aria-label="Main navigation">
@@ -919,8 +919,7 @@
             </tbody>
           </table>
           <div class="card-foot">
-            <span class="muted">Showing 10 of 128 transfers</span>
-            <div class="pager"><button class="btn btn-ghost btn-sm" disabled>Previous</button><button class="btn btn-ghost btn-sm">Next</button></div>
+            <span class="muted" id="historyCount"></span>
           </div>
         </div>
       </section>
@@ -941,7 +940,7 @@
           <span class="toolbar-spacer"></span>
           <div class="search-field slim">
             <svg class="icon icon-sm"><use href="#i-search"/></svg>
-            <input type="text" placeholder="Filter shared items…" aria-label="Filter shared items">
+            <input type="text" id="sharedFilter" placeholder="Filter shared items…" aria-label="Filter shared items">
           </div>
         </div>
 
@@ -1350,14 +1349,6 @@
               <div><dt>Discovery</dt><dd><span class="dot accent"></span>Active · mDNS</dd></div>
               <div><dt>IPv6</dt><dd class="muted">Not available</dd></div>
             </dl>
-            <div class="card-actions">
-              <button class="btn btn-secondary btn-sm" id="refreshNet"><svg class="icon icon-sm"><use href="#i-refresh"/></svg>Refresh Network</button>
-              <button class="btn btn-secondary btn-sm" id="runTest"><svg class="icon icon-sm"><use href="#i-activity"/></svg>Run Connection Test</button>
-            </div>
-            <div class="test-result" id="testResult" hidden>
-              <div class="progress slim"><div class="progress-fill" style="width:0%"></div></div>
-              <p class="test-note" id="testNote">Running connection test…</p>
-            </div>
           </div>
 
           <div class="card">
@@ -1452,7 +1443,7 @@
       <span class="statusbar-item"><svg class="icon icon-xs"><use href="#i-shield-check"/></svg>Encrypted transfers active</span>
       <span class="statusbar-spacer"></span>
       <span class="statusbar-item muted">4 transfers in progress</span>
-      <span class="statusbar-item muted mono">v0.7.0 · local-first</span>
+      <span class="statusbar-item muted mono">v0.8.0 · local-first</span>
     </footer>
 
     <nav class="mobile-nav" aria-label="Mobile navigation">
@@ -1634,6 +1625,8 @@
       <p class="modal-lede" id="pairLede">Enter this single-use code on the other DropSync device.</p>
       <div class="pair-host-session" id="pairHostSession">
         <p class="pairing-or">Your pairing code</p>
+        <div class="pair-qr" id="pairQr" role="img" aria-label="Pairing QR code" hidden></div>
+        <p class="muted">Scan it with DropSync on your phone, or enter the code by hand.</p>
         <div class="pairing-code">
           <span class="code mono">482-917</span>
           <button class="icon-btn" id="copyCode" aria-label="Copy pairing code" title="Copy code"><svg class="icon icon-sm"><use href="#i-copy"/></svg></button>
@@ -1641,6 +1634,7 @@
         <p class="pairing-wait"><span class="spinner"></span>Waiting for a device… <span class="muted mono" id="pairCountdown">5:00</span></p>
         <p class="muted">This device fingerprint: <span class="mono" id="pairSelfFingerprint">—</span></p>
       </div>
+      <button class="btn btn-primary" id="pairScan" type="button" hidden><svg class="icon icon-sm"><use href="#i-grid"/></svg>Scan QR code</button>
       <div class="pair-manual" id="manualConnect">
         <p class="pairing-or">Device not appearing automatically?</p>
         <div class="pair-manual-row">
@@ -1860,6 +1854,8 @@
 <!-- ============ TOASTS ============ -->
 <div class="toast-stack" id="toasts" aria-live="polite"></div>
 
+<script src="i18n.js"></script>
+<script src="qr.js"></script>
 <script src="app.js"></script>
 <script src="runtime.js"></script>
 <script src="updates-ui.js"></script>

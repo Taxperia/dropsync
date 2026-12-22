@@ -20,13 +20,30 @@ function readJson(filePath, fallback) {
   }
 }
 
+const MAX_NAME = 180;
+const MAX_FOLDER = 240;
+
 function safeFileName(input) {
-  const base = path.basename(String(input || "file"))
-    .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069<>:"/\\|?*]/g, "_")
-    .replace(/[. ]+$/g, "")
-    .slice(0, 180);
+  // Trim after shortening too: Windows drops trailing dots, so "x.exe." would land as "x.exe".
+  const trim = (value) => value.replace(/[. ]+$/g, "");
+  let base = trim(path.basename(String(input || "file")).replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069<>:"/\\|?*]/g, "_"));
+  if (base.length > MAX_NAME) {
+    const extension = path.extname(base).length <= 20 ? path.extname(base) : "";
+    base = trim(base.slice(0, MAX_NAME - extension.length).replace(/[\ud800-\udbff]$/, "") + extension);
+  }
   if (!base || base === "." || base === "..") return "file";
   return /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(base) ? `_${base}` : base;
+}
+
+// A sender describes the folder of a file as "Photos/2026". Every part becomes a plain
+// folder name, so the result always stays inside the receiving folder.
+function safeFolder(input) {
+  if (input === undefined || input === null || input === "") return "";
+  if (typeof input !== "string" || input.length > MAX_FOLDER) throw Object.assign(new Error("The folder path is too long"), { statusCode: 400 });
+  const parts = input.split("/");
+  if (parts.length > 16 || parts.some((part) => !part || part === "." || part === "..")) throw Object.assign(new Error("Invalid folder path"), { statusCode: 400 });
+  // "Name.{CLSID}" folders open as Windows shell objects instead of folders.
+  return parts.map((part) => safeFileName(part.replace(/[\\:]/g, "_")).replace(/[{}]/g, "_")).join("/");
 }
 
 function uniquePath(directory, fileName) {
@@ -94,6 +111,7 @@ module.exports = {
   readJson,
   readJsonBody,
   safeFileName,
+  safeFolder,
   sleep,
   uniquePath,
 };

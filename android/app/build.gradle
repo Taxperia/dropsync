@@ -19,8 +19,8 @@ android {
         applicationId "com.dropsync.app"
         minSdk 26
         targetSdk 35
-        versionCode 11
-        versionName "0.7.0"
+        versionCode 12
+        versionName "0.8.0"
         testInstrumentationRunner "com.dropsync.app.ShareSmoke"
     }
 
@@ -45,12 +45,20 @@ android {
         debug {
             signingConfig signingConfigs.debug
         }
+        // The published preview: not debuggable, but signed with the key of the earlier APKs so it installs as an update.
+        preview {
+            initWith debug
+            debuggable false
+            matchingFallbacks = ["release"]
+        }
         release {
             if (releaseKeyPath) signingConfig signingConfigs.release
             minifyEnabled false
             proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
         }
     }
+
+    buildFeatures { buildConfig true }
 
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
@@ -73,6 +81,10 @@ tasks.register("verifyReleaseSigningConfig") {
 dependencies {
     // Lightweight Ed25519/X25519 primitives used by the native LAN peer.
     implementation "org.bouncycastle:bcprov-jdk18on:1.79"
+    // Offline QR scanner for pairing.
+    implementation "com.journeyapps:zxing-android-embedded:4.3.0"
+    // The scanner asks for the camera permission through this library but does not bring it along.
+    implementation "androidx.core:core:1.13.1"
 }
 
 tasks.register("verifyDebugSigningKey") {
@@ -94,7 +106,7 @@ tasks.register("syncWebAssets", Sync) {
     // by a previous build with different credentials.
     outputs.upToDateWhen { false }
     from(rootProject.projectDir.parentFile) {
-        include "index.html", "styles.css", "app.js", "runtime.js", "updates-ui.js", "update-config.json", "project-info.js", "feature-settings.js", "workspace-features.js", "product.js", "auth.js", "auth-config.js", "welcome.html", "welcome.css", "welcome.js", "LICENSE"
+        include "index.html", "styles.css", "i18n.js", "qr.js", "app.js", "runtime.js", "updates-ui.js", "update-config.json", "project-info.js", "feature-settings.js", "workspace-features.js", "product.js", "auth.js", "auth-config.js", "welcome.html", "welcome.css", "welcome.js", "LICENSE"
     }
     into(layout.buildDirectory.dir("generated/web-assets/www"))
     doLast {
@@ -121,7 +133,7 @@ tasks.register("syncWebAssets", Sync) {
 
 tasks.configureEach { task ->
     if (task.name == "preReleaseBuild" || task.name == "validateSigningRelease") task.dependsOn("verifyReleaseSigningConfig")
-    if (task.name == "preDebugBuild" || task.name == "validateSigningDebug") {
+    if (task.name in ["preDebugBuild", "validateSigningDebug", "prePreviewBuild", "validateSigningPreview"]) {
         task.dependsOn("verifyDebugSigningKey")
     }
     if ((task.name.startsWith("merge") && task.name.endsWith("Assets")) || task.name.toLowerCase().contains("lint")) {

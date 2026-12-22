@@ -12,6 +12,10 @@ window.dropSyncSettings = (preferences) => [
       ["toggle", "Show transfer notifications", "Incoming requests, completed transfers and interruptions", 1],
       ["number", "Automatic retry attempts", "Reconnect interrupted transfers; 0 disables automatic retries", 3, [0, 5]],
     ] },
+    ...(isNativeDesktop && /Windows|Macintosh/.test(navigator.userAgent) ? [{ name: "This computer", items: [
+      ["toggle", "Start with the computer", "Open in the background when you sign in, ready to receive", 0],
+      ...(navigator.userAgent.includes("Windows") ? [["toggle", "Show in the right-click menu", "Send files and folders from File Explorer with DropSync", 0]] : []),
+    ] }] : []),
   ] },
   { id: "transfers", icon: "i-send", title: "Transfers", desc: "Bandwidth and receiving limits. A speed of 0 means unlimited.", groups: [
     { name: "Bandwidth", items: [["number", "Upload limit (KiB/s)", "Maximum combined outgoing speed", 0, [0, 1048576]], ["number", "Download limit (KiB/s)", "Maximum incoming speed", 0, [0, 1048576]]] },
@@ -28,6 +32,7 @@ window.dropSyncSettings = (preferences) => [
   { id: "organization", icon: "i-users", title: "Organization", desc: "Managed policies and account access.", custom: "organization", groups: [] },
   { id: "appearance", icon: "i-palette", title: "Appearance", desc: "Choose a palette for this device.", groups: [{ name: "Display", items: [
     ["select", "Theme", "Saved locally on this device", preferences.theme || "System", ["System", "Dark", "Light", "GitHub Dark", "GitHub Light", "Midnight", "Nord"]],
+    ["select", "Language", "Names of your files and devices are never translated", preferences.language || "System", ["System", "English", "Türkçe"]],
     ["toggle", "Reduce motion", "Keep transitions still", preferences.reduceMotion || 0],
   ] }] },
   { id: "updates", icon: "i-info", title: "Updates", desc: "Verified application updates.", custom: "updates", groups: [] },

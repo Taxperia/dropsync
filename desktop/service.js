@@ -5,5 +5,7 @@ process.parentPort.once("message", ({ data }) => {
   require("../src/data-lock").acquire(data.directory);
   const { register, migrate } = require("../src/local-vault");
   register(data.directory, Buffer.from(data.key), data.provider); migrate(data.directory);
+  if (typeof data.windowKey !== "string" || data.windowKey.length < 32) throw new Error("Missing window key");
+  globalThis.dropSyncWindowKey = data.windowKey;
   require("../server");
 });

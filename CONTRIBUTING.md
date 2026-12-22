@@ -23,6 +23,7 @@ Dependency updates are maintained manually; this repository does not schedule De
 - `npm run check` parses JavaScript without starting the application.
 - Node regression fixtures run on an isolated Docker-capable Linux host: provision `node:22-bookworm-slim`, then run `bash scripts/test-isolated.sh`. The runner disables networking, mounts source read-only, uses an empty target environment, and bounds resources. For release validation, set `DROPSYNC_TEST_IMAGE` to a reviewed image digest.
 - Java/Node protocol checks: `npm run test:android-protocol` and `npm run test:android-transfer` need JDK 17+ and Android SDK sources. Run them only in an isolated test environment.
+- `npm run test:android-pairing` compares the production Android pairing exchange with Node. It needs JDK 17+ and `DROPSYNC_BCPROV_JAR` pointing to the Bouncy Castle version in `android/app/build.gradle`; CI runs it with a pinned checksum. Changing either side of `src/pairing.js` / `PairingExchange.java` requires changing both.
 - UI, desktop and Android smoke tests require disposable runners. Android reset smoke tests must use an explicitly selected isolated emulator, never a physical or personal device. Inspect each script before running it.
 
 Describe exactly which checks ran and which remain pending in your pull request. Passing syntax checks does not establish runtime correctness or security.

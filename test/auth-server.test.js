@@ -122,3 +122,17 @@ test("self-hosted Google OAuth uses state and PKCE before issuing a session", as
   const replay = await request(running.base, "token?grant_type=pkce", { method: "POST", body: JSON.stringify({ auth_code: authCode, code_verifier: verifier }) });
   assert.equal(replay.response.status, 401);
 });
+
+test("password guessing is limited per real address and per account", async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "dropsync-auth-limit-"));
+  const { server, base } = await start(directory, { DROPSYNC_AUTH_TRUST_PROXY: "true" });
+  t.after(() => { server.close(); fs.rmSync(directory, { recursive: true, force: true }); });
+  assert.equal((await request(base, "signup", { method: "POST", body: JSON.stringify({ email: "victim@example.com", password: "the-real-password" }) })).response.status, 201);
+  const guess = async (forwarded, email = "victim@example.com", password = "wrong-password") => (await request(base, "token?grant_type=password", { method: "POST", headers: { "X-Forwarded-For": forwarded }, body: JSON.stringify({ email, password }) })).response.status;
+  const statuses = [];
+  for (let index = 0; index < 12; index++) statuses.push(await guess(`203.0.113.${index}, 198.51.100.7`, "nobody@example.com"));
+  assert.deepEqual(statuses.slice(-2), [429, 429], "a made-up first address does not reset the limit");
+  for (let index = 0; index < 20; index++) assert.equal(await guess(`198.51.100.${index + 10}`), 401);
+  assert.equal(await guess("198.51.100.99"), 429, "many addresses cannot keep guessing one account");
+  assert.equal(await guess("198.51.100.98", "other@example.com"), 401);
+});

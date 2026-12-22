@@ -8,12 +8,15 @@ files:
   - desktop/updater.js
   - desktop/service.js
   - desktop/vault.js
+  - desktop/integration.js
   - desktop/icon.ico
   - server.js
   - src/**
   - index.html
   - app.js
   - runtime.js
+  - i18n.js
+  - qr.js
   - updates-ui.js
   - project-info.js
   - feature-settings.js
@@ -69,4 +72,5 @@ nsis:
   uninstallerSidebar: desktop/installer-sidebar.bmp
   license: LICENSE
   deleteAppDataOnUninstall: false
+  include: desktop/installer.nsh
 artifactName: DropSync-Setup-${version}.${ext}

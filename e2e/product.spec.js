@@ -137,7 +137,7 @@ test("history columns and shared files show actual completed records", async ({ 
   });
   const cells = page.locator(".history-table tbody tr").first().locator("td");
   await expect(cells).toHaveCount(8);
-  await expect(cells.nth(5)).toHaveText("completed");
+  await expect(cells.nth(5)).toHaveText("Completed");
   await page.setViewportSize({ width: 320, height: 780 });
   await page.evaluate(() => { location.hash = "#shared"; });
   await expect(page.locator(".shared-card")).toHaveCount(1);

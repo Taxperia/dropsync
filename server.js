@@ -8,28 +8,38 @@ const path = require("node:path");
 const { once } = require("node:events");
 const { DiscoveryService } = require("./src/discovery");
 const {
-  createPairingEnvelope,
   createPairingSession,
   fingerprint,
-  openPairingEnvelope,
   openWithKey,
   publicIdentity,
   sealWithKey,
   timingSafeStringEqual,
   validatePublicIdentity,
-  signObject, verifyObject, pairingProofPayload,
+  signObject, verifyObject,
 } = require("./src/security");
+const { PAIRING_VERSION, PairingExchange, pairingProof } = require("./src/pairing");
 const { Store } = require("./src/store");
 const { resolvePeer, isPrivateIpv4 } = require("./src/peer-address");
 const { listVolumes } = require("./src/storage");
-const { TransferManager } = require("./src/transfer-manager");
+const { TransferManager, MAX_BATCH_FILES } = require("./src/transfer-manager");
+const { createPairLink, parsePairLink } = require("./src/pair-link");
+const { collectFiles } = require("./src/local-import");
 const { receivedFile, showFolder } = require("./src/received-files");
 const { previewInfo } = require("./src/image-preview");
-const { jsonResponse, readJsonBody, safeFileName, readJson, atomicWriteJson } = require("./src/utils");
+const { jsonResponse, readJsonBody, safeFileName, safeFolder, readJson, atomicWriteJson } = require("./src/utils");
 
 const ROOT = __dirname;
+function readPackagedAuthConfig() {
+  if (path.basename(ROOT) !== "app.asar") return null;
+  try {
+    const { url, publishableKey } = JSON.parse(fs.readFileSync(path.join(ROOT, "..", "dropsync-auth-config.json"), "utf8"));
+    if (new URL(url).protocol !== "https:" || typeof publishableKey !== "string" || publishableKey.length < 32) return null;
+    return { type: "dropsync", url, publishableKey };
+  } catch { return null; }
+}
+const packagedAuthConfig = readPackagedAuthConfig();
 function configuredAuthOrigin() {
-  const candidate = process.env.DROPSYNC_AUTH_URL || (() => {
+  const candidate = packagedAuthConfig?.url || process.env.DROPSYNC_AUTH_URL || (() => {
     try { return fs.readFileSync(path.join(ROOT, "auth-config.js"), "utf8").match(/\burl:\s*["']([^"']+)["']/)?.[1] || ""; }
     catch { return ""; }
   })();
@@ -74,6 +84,7 @@ const pairingAttempts = new Map();
 const authFlows = new Map();
 const lastTransferStatuses = new Map();
 let pendingIncomingIds = new Set();
+const REQUEST_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 let pairingSession = null;
 let serverPort = PORT;
 
@@ -82,7 +93,7 @@ function broadcast(type, data) {
   for (const response of eventClients) response.write(body);
   if (type === "incoming" && data.length) process.parentPort?.postMessage({ type: "incoming-pending", count: data.length });
   if (type === "incoming") {
-    for (const item of data) if (!pendingIncomingIds.has(item.id)) broadcast("notification", store.notify({ title: "Incoming file", message: `${item.fileName} from ${item.deviceName}`, transferId: item.id, kind: "incoming" }));
+    for (const item of data) if (!pendingIncomingIds.has(item.id)) broadcast("notification", store.notify({ title: "Incoming file", message: `${item.batch ? `${item.batch.count} files` : item.fileName} from ${item.deviceName}`, transferId: item.id, kind: "incoming" }));
     pendingIncomingIds = new Set(data.map((item) => item.id));
   }
   if (type === "transfer") {
@@ -90,13 +101,19 @@ function broadcast(type, data) {
     if (lastTransferStatuses.size > 1000) lastTransferStatuses.delete(lastTransferStatuses.keys().next().value);
     if (previous !== data.status && ["completed", "failed", "retrying"].includes(data.status)) broadcast("notification", store.notify({ title: { completed: "Transfer completed", failed: "Transfer interrupted", retrying: "Connection interrupted · retrying" }[data.status], message: `${data.fileName}${data.error ? ": " + String(data.error).slice(0, 250) : ""}`, transferId: data.id, kind: data.status, canRetry: data.status === "failed" && data.direction === "send" }));
   }
-  if (type === "notification" && store.settings.notificationsEnabled) process.parentPort?.postMessage({ type: "notification", title: data.title, body: data.message });
-  if (["transfer", "settings"].includes(type)) process.parentPort?.postMessage({ type: "runtime-state", active: [...transfers.active.values()].filter((item) => ["connecting", "sending", "receiving", "scanning", "publishing", "retrying", "awaiting-acceptance"].includes(item.status)).length, keepRunning: store.settings.keepRunningInBackground, clipboardEnabled: store.settings.clipboardEnabled, keepAwake: store.settings.keepAwakeWhileSharing && store.settings.receivingEnabled });
+  if (type === "notification" && store.settings.notificationsEnabled) process.parentPort?.postMessage({ type: "notification", title: data.title, body: data.message, kind: data.kind, transferId: data.transferId });
+  if (type === "incoming") process.parentPort?.postMessage({ type: "incoming-ids", ids: data.map((item) => item.id) });
+  if (["transfer", "settings"].includes(type)) process.parentPort?.postMessage({ type: "runtime-state", active: [...transfers.active.values()].filter((item) => ["connecting", "sending", "receiving", "scanning", "publishing", "retrying", "awaiting-acceptance"].includes(item.status)).length, keepRunning: store.settings.keepRunningInBackground, clipboardEnabled: store.settings.clipboardEnabled, language: store.settings.ui?.language || "System", keepAwake: store.settings.keepAwakeWhileSharing && store.settings.receivingEnabled });
 }
 
 const desktopActions = new Map();
 process.parentPort?.on("message", ({ data }) => {
-  if (!["file-action-result", "update-result"].includes(data?.type)) return;
+  if (data?.type === "incoming-decision") {
+    try { transfers.decideIncoming(data.id, data.accept === true); } catch { /* it was answered or expired in the meantime */ }
+    return;
+  }
+  if (data?.type === "import-paths" && Array.isArray(data.paths)) { importLocalPaths(data.paths); return; }
+  if (!["file-action-result", "update-result", "integration-result"].includes(data?.type)) return;
   const pending = desktopActions.get(data.requestId);
   if (!pending) return;
   clearTimeout(pending.timer); desktopActions.delete(data.requestId);
@@ -110,6 +127,14 @@ function desktopUpdate(action, body = {}) {
     const timer = setTimeout(() => { desktopActions.delete(requestId); reject(new Error("Update operation timed out")); }, 11 * 60_000);
     desktopActions.set(requestId, { resolve, reject, timer });
     process.parentPort.postMessage({ type: "update-action", requestId, action, body });
+  });
+}
+function desktopIntegration(change = null) {
+  return new Promise((resolve, reject) => {
+    const requestId = crypto.randomUUID();
+    const timer = setTimeout(() => { desktopActions.delete(requestId); reject(Object.assign(new Error("Desktop did not respond"), { statusCode: 503 })); }, 20_000);
+    desktopActions.set(requestId, { resolve, reject, timer });
+    process.parentPort.postMessage({ type: "integration", requestId, change });
   });
 }
 function desktopFileAction(action, target) {
@@ -137,7 +162,10 @@ const discovery = new DiscoveryService({
 const transfers = new TransferManager({
   store,
   discovery,
-  onEvent: (type, data) => broadcast(type, data),
+  onEvent: (type, data) => {
+    broadcast(type, data);
+    if (type === "transfer" && data.direction === "send" && data.status === "completed") setImmediate(releaseStagedFile, data.stagedFileId);
+  },
 });
 
 function publicDevice(device) {
@@ -148,6 +176,7 @@ function publicDevice(device) {
     address: device.address,
     port: device.port,
     trusted: Boolean(store.getTrustedDevice(device.deviceId)),
+    incoming: store.getTrustedDevice(device.deviceId)?.incoming || "default",
     online: device.online !== false,
     lastSeen: device.lastSeen,
     fingerprint: fingerprint(device.signingPublicKey),
@@ -248,6 +277,13 @@ function requireLocal(req) {
   }
 }
 
+// The desktop app shares a random key with its own window only, so other programs and
+// accounts on this computer cannot use the API. Browser mode has no such channel.
+function requireDesktopWindow(req) {
+  const key = globalThis.dropSyncWindowKey;
+  if (key && !timingSafeStringEqual(req.headers["x-dropsync-window"] || "", key)) throw Object.assign(new Error("Open DropSync from the desktop app"), { statusCode: 403 });
+}
+
 function requireCsrf(req) {
   if (!timingSafeStringEqual(req.headers["x-dropsync-csrf"] || "", CSRF_TOKEN)) {
     const error = new Error("Invalid request token");
@@ -336,83 +372,129 @@ async function pairWithDevice(deviceId, code) {
   const device = discovery.get(deviceId);
   if (!device) throw new Error("Device is no longer online");
   if (!/^\d{6}$/.test(String(code))) throw new Error("Enter the six-digit pairing code");
-  const payload = {
-    code: String(code),
-    identity: publicIdentity(store.identity),
-    name: store.settings.deviceName,
-    deviceType: DEVICE_TYPE,
-    timestamp: Date.now(),
-    port: serverPort,
-  };
-  payload.proof = signObject(pairingProofPayload(payload), store.identity.signingPrivateKey);
-  const { envelope, key, requestId } = createPairingEnvelope(device.exchangePublicKey, payload);
-  const response = await postJson({ host: device.address, port: device.port, path: "/peer/pair", body: envelope });
-  const remote = openWithKey(key, requestId, response);
-  if (!validatePublicIdentity(remote.identity) || remote.identity.deviceId !== device.deviceId) throw new Error("Peer identity changed during pairing");
-  if (remote.identity.signingPublicKey !== device.signingPublicKey || remote.identity.exchangePublicKey !== device.exchangePublicKey) {
-    throw new Error("Peer key mismatch detected");
+  const requestId = crypto.randomUUID();
+  const identity = publicIdentity(store.identity);
+  const exchange = new PairingExchange({ role: "initiator", code: String(code), requestId, initiator: identity, responder: device });
+  const send = (step, body) => postJson({ host: device.address, port: device.port, path: `/peer/pair/${step}`, body: { version: PAIRING_VERSION, requestId, ...body } });
+  let answer;
+  try { answer = await send("start", { identity, share: exchange.share.toString("base64url") }); }
+  catch (error) {
+    if (error.message === "Unknown peer endpoint") throw new Error("The other device uses an older DropSync version. Update both devices, then pair again.");
+    throw error;
   }
-  const trusted = store.trustDevice({ ...remote.identity, name: remote.name, deviceType: device.deviceType });
+  const keys = exchange.finish(Buffer.from(String(answer.share || ""), "base64url"));
+  if (!timingSafeStringEqual(answer.confirmation || "", keys.confirmation.toString("base64url"))) throw new Error("Pairing code is invalid");
+  const payload = { name: store.settings.deviceName, deviceType: DEVICE_TYPE, port: serverPort };
+  payload.proof = signObject(pairingProof("initiator", keys.session, identity, payload), store.identity.signingPrivateKey);
+  const remote = openWithKey(keys.responderKey, requestId, await send("finish", sealWithKey(keys.initiatorKey, requestId, payload)));
+  const remoteIdentity = publicIdentity({ ...device });
+  if (!validPairingDetails(remote) || !verifyObject(pairingProof("responder", keys.session, remoteIdentity, remote), remote.proof, device.signingPublicKey)) throw new Error("Peer identity could not be verified during pairing");
+  const trusted = store.trustDevice({ ...remoteIdentity, name: remote.name, deviceType: device.deviceType });
   store.rememberPeer(`${device.address}:${device.port}`);
   discovery.markTrust(deviceId);
   broadcast("devices", discovery.list().map(publicDevice));
   return trusted;
 }
 
-async function handlePeerPair(req, res) {
+// The scanned code names the device, so an answer from any other device is ignored.
+async function pairFromLink(link) {
+  const { deviceId, code, targets } = parsePairLink(link);
+  if (deviceId === store.identity.deviceId) throw new Error("This is your own device");
+  if (!discovery.get(deviceId)) {
+    await Promise.any(targets.map(async (target) => {
+      if ((await probePeer(target)).deviceId !== deviceId) throw new Error("Another device answered at this address");
+    })).catch(() => { throw new Error("Could not reach the device. Connect both devices to the same network, then scan again."); });
+  }
+  return pairWithDevice(deviceId, code);
+}
+
+function validPairingDetails(payload) {
+  return typeof payload?.name === "string" && Boolean(payload.name.trim()) && payload.name.length <= 48 && typeof payload.deviceType === "string" && payload.deviceType.length <= 32
+    && Number.isInteger(payload.port) && payload.port >= 1 && payload.port <= 65535;
+}
+
+async function handlePairStart(req, res) {
   if (!rateLimitPairing(req.socket.remoteAddress || "unknown")) return jsonResponse(res, 429, { error: "Too many pairing attempts" });
-  const envelope = await readJsonBody(req, 48 * 1024);
-  let opened;
-  try { opened = openPairingEnvelope(store.identity.exchangePrivateKey, envelope); } catch { return jsonResponse(res, 400, { error: "Invalid encrypted pairing request" }); }
-  const payload = opened.payload;
+  const { version, requestId, identity, share } = await readJsonBody(req, 16 * 1024);
+  if (version !== PAIRING_VERSION || !REQUEST_ID.test(requestId || "") || !validatePublicIdentity(identity)) return jsonResponse(res, 400, { error: "Invalid pairing request" });
+  if (!store.peerAllowed(identity.deviceId)) return jsonResponse(res, 403, { error: "Device is not allowed by organization policy" });
+  const pinned = store.getTrustedDevice(identity.deviceId);
+  if (pinned && (pinned.signingPublicKey !== identity.signingPublicKey || pinned.exchangePublicKey !== identity.exchangePublicKey)) return jsonResponse(res, 409, { error: "Pinned identity changed. Remove trust and verify the fingerprint before pairing again." });
   if (!pairingSession || pairingSession.expiresAt < Date.now()) return jsonResponse(res, 409, { error: "No active pairing session" });
-  pairingSession.attempts = (pairingSession.attempts || 0) + 1;
-  if (pairingSession.attempts > 5 || !timingSafeStringEqual(payload.code || "", pairingSession.code)) {
-    if (pairingSession.attempts > 5) pairingSession = null;
-    return jsonResponse(res, 401, { error: "Pairing code is invalid" });
-  }
-  if (!validatePublicIdentity(payload.identity) || typeof payload.name !== "string" || !payload.name.trim() || payload.name.length > 48 || !Number.isFinite(payload.timestamp) || Math.abs(Date.now() - payload.timestamp) > 2 * 60 * 1000
-    || !verifyObject(pairingProofPayload(payload), payload.proof, payload.identity.signingPublicKey)) {
-    return jsonResponse(res, 400, { error: "Invalid peer identity" });
-  }
-  if (!store.peerAllowed(payload.identity.deviceId)) return jsonResponse(res, 403, { error: "Device is not allowed by organization policy" });
-  if (payload.port !== undefined && (!Number.isInteger(payload.port) || payload.port < 1 || payload.port > 65535)) return jsonResponse(res, 400, { error: "Invalid peer port" });
-  const pinned = store.getTrustedDevice(payload.identity.deviceId);
-  if (pinned && (pinned.signingPublicKey !== payload.identity.signingPublicKey || pinned.exchangePublicKey !== payload.identity.exchangePublicKey)) return jsonResponse(res, 409, { error: "Pinned identity changed. Remove trust and verify the fingerprint before pairing again." });
-  store.trustDevice({ ...payload.identity, name: payload.name, deviceType: discovery.get(payload.identity.deviceId)?.deviceType || payload.deviceType });
-  const address = String(req.socket.remoteAddress || "").replace(/^::ffff:/, "");
-  const port = payload.port || discovery.get(payload.identity.deviceId)?.port || 47821;
-  if (isPrivateIpv4(address)) { store.rememberPeer(`${address}:${port}`); probePeer({ host: address, port }).catch(() => {}); }
+  // Every start costs one attempt: the confirmation below lets the caller check one guess.
+  pairingSession.attempts += 1;
+  if (pairingSession.attempts > 5) { pairingSession = null; return jsonResponse(res, 401, { error: "Too many pairing attempts. Create a new code." }); }
+  if (pairingSession.pending.has(requestId)) return jsonResponse(res, 409, { error: "Invalid pairing request" });
+  let exchange, keys;
+  try {
+    exchange = new PairingExchange({ role: "responder", code: pairingSession.code, requestId, initiator: identity, responder: publicIdentity(store.identity) });
+    keys = exchange.finish(Buffer.from(String(share || ""), "base64url"));
+  } catch { return jsonResponse(res, 400, { error: "Invalid pairing request" }); }
+  pairingSession.pending.set(requestId, { identity: publicIdentity(identity), keys });
+  jsonResponse(res, 200, { share: exchange.share.toString("base64url"), confirmation: keys.confirmation.toString("base64url") });
+}
+
+async function handlePairFinish(req, res) {
+  const envelope = await readJsonBody(req, 48 * 1024);
+  const pending = pairingSession && pairingSession.expiresAt >= Date.now() && envelope.version === PAIRING_VERSION ? pairingSession.pending.get(envelope.requestId) : null;
+  if (!pending) return jsonResponse(res, 409, { error: "No active pairing session" });
+  pairingSession.pending.delete(envelope.requestId);
+  const { identity, keys } = pending;
+  let payload;
+  try { payload = openWithKey(keys.initiatorKey, envelope.requestId, envelope); } catch { return jsonResponse(res, 401, { error: "Pairing code is invalid" }); }
+  if (!validPairingDetails(payload) || !verifyObject(pairingProof("initiator", keys.session, identity, payload), payload.proof, identity.signingPublicKey)) return jsonResponse(res, 400, { error: "Invalid peer identity" });
   pairingSession = null;
-  discovery.markTrust(payload.identity.deviceId);
-  broadcast("paired", { deviceId: payload.identity.deviceId, name: payload.name });
-  const response = sealWithKey(opened.key, envelope.requestId, {
-    identity: publicIdentity(store.identity),
-    name: store.settings.deviceName,
-    deviceType: DEVICE_TYPE,
-  });
-  jsonResponse(res, 200, response);
+  store.trustDevice({ ...identity, name: payload.name, deviceType: discovery.get(identity.deviceId)?.deviceType || payload.deviceType });
+  const address = String(req.socket.remoteAddress || "").replace(/^::ffff:/, "");
+  if (isPrivateIpv4(address)) { store.rememberPeer(`${address}:${payload.port}`); probePeer({ host: address, port: payload.port }).catch(() => {}); }
+  discovery.markTrust(identity.deviceId);
+  broadcast("paired", { deviceId: identity.deviceId, name: payload.name });
+  const answer = { name: store.settings.deviceName, deviceType: DEVICE_TYPE, port: serverPort };
+  answer.proof = signObject(pairingProof("responder", keys.session, publicIdentity(store.identity), answer), store.identity.signingPrivateKey);
+  jsonResponse(res, 200, sealWithKey(keys.responderKey, envelope.requestId, answer));
+}
+
+async function testDeviceConnection(deviceId) {
+  const device = discovery.get(deviceId);
+  if (!device) throw new Error("Device is no longer online");
+  const samples = [];
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const started = process.hrtime.bigint();
+    const packet = await getJson({ host: device.address, port: device.port, path: "/peer/info" });
+    samples.push(Number(process.hrtime.bigint() - started) / 1e6);
+    if (packet?.data?.signingPublicKey !== device.signingPublicKey || !verifyObject(packet.data, packet.signature, device.signingPublicKey)) throw new Error("Another device answered at this address");
+  }
+  samples.sort((left, right) => left - right);
+  return { deviceId, name: device.name, latencyMs: Math.round(samples[2] * 10) / 10, slowestMs: Math.round(samples[4] * 10) / 10, samples: samples.length };
 }
 
 async function stageFile(req, res) {
-  if (stagedFiles.size >= 100) return jsonResponse(res, 429, { error: "Remove some selected files before adding more" });
+  if (stagedFiles.size >= MAX_BATCH_FILES) return jsonResponse(res, 429, { error: "Remove some selected files before adding more" });
   const encodedName = req.headers["x-dropsync-file-name"];
   let name = "file";
   try { name = Buffer.from(String(encodedName || ""), "base64url").toString("utf8"); } catch { /* fallback */ }
   name = safeFileName(name);
+  const folder = safeFolder(Buffer.from(String(req.headers["x-dropsync-folder"] || ""), "base64url").toString("utf8"));
   const declaredSize = Number(req.headers["content-length"]);
   const limit = Math.min(store.settings.maxIncomingFileBytes, MAX_STAGE_BYTES);
   if (Number.isFinite(declaredSize) && declaredSize > limit) return jsonResponse(res, 413, { error: "File exceeds the configured size limit" });
+  const record = await stageStream(req, name, folder);
+  jsonResponse(res, 201, publicStaged(record));
+}
 
+function publicStaged({ path: _path, ...item }) { return item; }
+
+async function stageStream(source, name, folder) {
+  const limit = Math.min(store.settings.maxIncomingFileBytes, MAX_STAGE_BYTES);
   const id = crypto.randomUUID();
   const tempPath = path.join(DATA_DIR, "staging", `${id}.part`);
   const finalPath = path.join(DATA_DIR, "staging", `${id}.bin`);
   const output = fs.createWriteStream(tempPath, { flags: "wx", mode: 0o600 });
-  output.on("error", (error) => req.destroy(error));
+  output.on("error", (error) => source.destroy(error));
   const hash = crypto.createHash("sha256");
   let size = 0;
   try {
-    for await (const chunk of req) {
+    for await (const chunk of source) {
       size += chunk.length;
       if (size > limit) throw Object.assign(new Error("File exceeds the configured size limit"), { statusCode: 413 });
       hash.update(chunk);
@@ -421,10 +503,10 @@ async function stageFile(req, res) {
     output.end();
     await once(output, "finish");
     fs.renameSync(tempPath, finalPath);
-    const record = { id, name, size, sha256: hash.digest("hex"), path: finalPath, createdAt: Date.now() };
+    const record = { id, name, folder, size, sha256: hash.digest("hex"), path: finalPath, createdAt: Date.now() };
     stagedFiles.set(id, record);
     saveStaging();
-    jsonResponse(res, 201, { id, name, size, sha256: record.sha256 });
+    return record;
   } catch (error) {
     output.destroy();
     try { fs.unlinkSync(tempPath); } catch { /* nothing to remove */ }
@@ -432,7 +514,34 @@ async function stageFile(req, res) {
   }
 }
 
+// Files chosen with "Send with DropSync" in Explorer. The window opens the send dialog
+// when they are ready; nothing is sent before the user picks a device.
+let importQueue = Promise.resolve();
+function importLocalPaths(paths) {
+  importQueue = importQueue.then(async () => {
+    broadcast("staged", { busy: true });
+    let error = null;
+    try {
+      const files = collectFiles(paths.slice(0, MAX_BATCH_FILES), MAX_BATCH_FILES - stagedFiles.size);
+      for (const file of files) await stageStream(fs.createReadStream(file.path), safeFileName(file.name), safeFolder(file.folder.split("/").map((part) => part && safeFileName(part)).join("/")));
+    } catch (failure) { error = String(failure.message).slice(0, 200); }
+    broadcast("staged", { busy: false, error, stagedFiles: [...stagedFiles.values()].map(publicStaged) });
+  });
+}
+
+// A sent file no longer needs its local copy. Copies of failed transfers stay for Retry
+// until the 24-hour cleanup.
+function releaseStagedFile(id) {
+  const staged = stagedFiles.get(id);
+  if (!staged || transfers.list().some((transfer) => transfer.stagedFileId === id && transfer.status !== "completed")) return;
+  try { fs.unlinkSync(staged.path); }
+  catch (error) { if (error.code !== "ENOENT") return; }
+  stagedFiles.delete(id);
+  saveStaging();
+}
+
 function cleanStaging() {
+  store.cleanPartials();
   const cutoff = Date.now() - 24 * 60 * 60 * 1000;
   for (const [id, file] of stagedFiles) {
     if (file.createdAt < cutoff && ![...transfers.active.values()].some((transfer) => transfer.stagedFileId === id)) {
@@ -445,7 +554,7 @@ function cleanStaging() {
 
 function bootstrapPayload() {
   return {
-    version: "0.7.0",
+    version: require("./package.json").version,
     csrfToken: CSRF_TOKEN,
     self: selfInfo(),
     settings: store.settings,
@@ -460,7 +569,7 @@ function bootstrapPayload() {
     incomingRequests: transfers.approvals.list(),
     desktop: Boolean(process.parentPort),
     security: {
-      protocol: "DropSync transfer/2 (discovery and pairing/1)",
+      protocol: "DropSync transfer/2 (discovery/1, pairing/2)",
       identity: "Ed25519",
       keyAgreement: "X25519 + HKDF-SHA-256",
       encryption: "AES-256-GCM per 256 KiB chunk",
@@ -482,12 +591,16 @@ const MIME = {
 function serveStatic(url, res) {
   const pathname = url.pathname === "/" ? "/welcome.html" : url.pathname;
   // Never expose source, installers, configuration, or private data through the UI server.
-  const publicFiles = new Set(["/index.html", "/styles.css", "/app.js", "/runtime.js", "/updates-ui.js", "/project-info.js", "/feature-settings.js", "/workspace-features.js", "/product.js", "/auth.js", "/auth-config.js", "/welcome.html", "/welcome.css", "/welcome.js"]);
+  const publicFiles = new Set(["/index.html", "/styles.css", "/i18n.js", "/qr.js", "/app.js", "/runtime.js", "/updates-ui.js", "/project-info.js", "/feature-settings.js", "/workspace-features.js", "/product.js", "/auth.js", "/auth-config.js", "/welcome.html", "/welcome.css", "/welcome.js"]);
   if (!publicFiles.has(pathname)) return jsonResponse(res, 404, { error: "Not found" });
   let decoded;
   try { decoded = decodeURIComponent(pathname); } catch { return jsonResponse(res, 400, { error: "Invalid path" }); }
   const filePath = path.resolve(ROOT, `.${decoded}`);
   if (!filePath.startsWith(`${ROOT}${path.sep}`) || filePath.startsWith(`${DATA_DIR}${path.sep}`)) return jsonResponse(res, 404, { error: "Not found" });
+  if (pathname === "/auth-config.js" && packagedAuthConfig) {
+    res.writeHead(200, { "Content-Type": MIME[".js"], "Cache-Control": "no-store" });
+    return res.end(`window.DROPSYNC_AUTH = Object.freeze(${JSON.stringify(packagedAuthConfig)});\n`);
+  }
   let stat;
   try { stat = fs.statSync(filePath); } catch { return jsonResponse(res, 404, { error: "Not found" }); }
   if (!stat.isFile()) return jsonResponse(res, 404, { error: "Not found" });
@@ -507,7 +620,9 @@ async function route(req, res) {
     const peerAddress = String(req.socket.remoteAddress || "").replace(/^::ffff:/, "");
     if (peerAddress !== "::1" && !isPrivateIpv4(peerAddress)) return jsonResponse(res, 403, { error: "Only private LAN or Tailscale peers are allowed" });
     if (req.method === "GET" && url.pathname === "/peer/info") return jsonResponse(res, 200, discovery.createAnnouncement());
-    if (req.method === "POST" && url.pathname === "/peer/pair") return handlePeerPair(req, res);
+    if (req.method === "POST" && url.pathname === "/peer/pair/start") return handlePairStart(req, res);
+    if (req.method === "POST" && url.pathname === "/peer/pair/finish") return handlePairFinish(req, res);
+    if (req.method === "POST" && url.pathname === "/peer/pair") return jsonResponse(res, 426, { error: "Update DropSync on both devices, then pair again" });
     if (req.method === "POST" && url.pathname === "/peer/transfers") return transfers.receive(req, res);
     if (req.method === "POST" && url.pathname === "/peer/transfers/prepare") return transfers.prepareIncoming(req, res);
     return jsonResponse(res, 404, { error: "Unknown peer endpoint" });
@@ -526,6 +641,7 @@ async function route(req, res) {
   if (url.pathname === "/healthz") return jsonResponse(res, 200, { ok: true, deviceId: store.identity.deviceId });
 
   if (url.pathname.startsWith("/api/")) {
+    requireDesktopWindow(req);
     if (!["GET", "HEAD"].includes(req.method)) requireCsrf(req);
     if (req.method === "POST" && url.pathname === "/api/auth/flow") {
       for (const [key, expires] of authFlows) if (expires < Date.now()) authFlows.delete(key);
@@ -592,6 +708,11 @@ async function route(req, res) {
       store.rememberPeer(address);
       return jsonResponse(res, 200, { device: publicDevice(device) });
     }
+    const testMatch = url.pathname.match(/^\/api\/devices\/([a-f0-9]{32})\/test$/);
+    if (req.method === "POST" && testMatch) {
+      try { return jsonResponse(res, 200, await testDeviceConnection(testMatch[1])); }
+      catch (error) { return jsonResponse(res, 502, { error: error.message }); }
+    }
     if (req.method === "GET" && url.pathname === "/api/transfers") return jsonResponse(res, 200, { transfers: transfers.list() });
     if (req.method === "DELETE" && url.pathname === "/api/transfers") {
       const status = url.searchParams.get("status");
@@ -612,8 +733,9 @@ async function route(req, res) {
       return;
     }
     if (req.method === "POST" && url.pathname === "/api/pairing/session") {
-      pairingSession = { ...createPairingSession(), attempts: 0 };
-      return jsonResponse(res, 200, { code: pairingSession.code, expiresAt: pairingSession.expiresAt, self: selfInfo() });
+      pairingSession = { ...createPairingSession(), attempts: 0, pending: new Map() };
+      const self = selfInfo();
+      return jsonResponse(res, 200, { code: pairingSession.code, expiresAt: pairingSession.expiresAt, link: createPairLink({ ...self, code: pairingSession.code }), self });
     }
     if (req.method === "PUT" && url.pathname === "/api/settings") {
       const oldScan = JSON.stringify([store.settings.virusTotalEnabled, store.settings.virusTotalUploadUnknown, store.settings.virusTotalBlockUnknown]);
@@ -628,10 +750,21 @@ async function route(req, res) {
     }
     if (req.method === "POST" && url.pathname === "/api/pair") {
       const body = await readJsonBody(req);
-      const trusted = await pairWithDevice(body.deviceId, body.code);
+      let trusted;
+      try { trusted = body.link === undefined ? await pairWithDevice(body.deviceId, body.code) : await pairFromLink(body.link); }
+      catch (error) { return jsonResponse(res, 400, { error: String(error.message).slice(0, 200) }); }
       return jsonResponse(res, 200, { trusted: { deviceId: trusted.deviceId, name: trusted.name, fingerprint: trusted.fingerprint } });
     }
     const trustedMatch = url.pathname.match(/^\/api\/trusted\/([a-f0-9]{32})$/i);
+    if (req.method === "PUT" && trustedMatch) {
+      const id = trustedMatch[1].toLowerCase(), device = store.setIncomingRule(id, (await readJsonBody(req)).incoming);
+      broadcast("devices", knownDevices());
+      return jsonResponse(res, 200, { deviceId: id, incoming: device.incoming });
+    }
+    if (["GET", "PUT"].includes(req.method) && url.pathname === "/api/desktop/integration") {
+      if (!process.parentPort) return jsonResponse(res, 200, { available: false });
+      return jsonResponse(res, 200, await desktopIntegration(req.method === "PUT" ? await readJsonBody(req) : null));
+    }
     if (req.method === "DELETE" && trustedMatch) {
       const removed = store.removeTrustedDevice(trustedMatch[1].toLowerCase());
       transfers.revokeDevice(trustedMatch[1].toLowerCase());
@@ -650,7 +783,7 @@ async function route(req, res) {
     if (req.method === "POST" && url.pathname === "/api/stage/text") {
       const body = await readJsonBody(req, 1100 * 1024), text = body.text;
       if (typeof text !== "string" || !text.trim() || Buffer.byteLength(text, "utf8") > 1024 * 1024) return jsonResponse(res, 400, { error: "Enter text up to 1 MiB" });
-      if (stagedFiles.size >= 100) return jsonResponse(res, 429, { error: "Remove some selected files first" });
+      if (stagedFiles.size >= MAX_BATCH_FILES) return jsonResponse(res, 429, { error: "Remove some selected files first" });
       const id = crypto.randomUUID(), target = path.join(DATA_DIR, "staging", `${id}.bin`), contents = Buffer.from(text);
       fs.writeFileSync(target, contents, { flag: "wx", mode: 0o600 });
       const record = { id, name: body.kind === "clipboard" ? "Clipboard text.txt" : "Shared text.txt", size: contents.length, sha256: crypto.createHash("sha256").update(contents).digest("hex"), path: target, createdAt: Date.now() };
@@ -661,7 +794,7 @@ async function route(req, res) {
       const previous = transfers.list().find((item) => item.id === retryMatch[1]);
       if (!previous || previous.direction !== "send" || !["failed", "cancelled"].includes(previous.status)) return jsonResponse(res, 400, { error: "Only a stopped outgoing transfer may be retried" });
       const staged = stagedFiles.get(previous.stagedFileId); if (!staged) return jsonResponse(res, 404, { error: "Select the source file again before retrying" });
-      return jsonResponse(res, 202, { transfer: await transfers.send({ deviceId: previous.deviceId, stagedFile: staged, operationId: previous.operationId || previous.id, retryOf: previous.id }) });
+      return jsonResponse(res, 202, { transfer: await transfers.send({ deviceId: previous.deviceId, stagedFile: staged, operationId: previous.operationId || previous.id, retryOf: previous.id, batch: previous.batch }) });
     }
     if (req.method === "POST" && url.pathname === "/api/stage") return stageFile(req, res);
     const stageMatch = url.pathname.match(/^\/api\/stage\/([0-9a-f-]{36})$/i);
@@ -676,16 +809,21 @@ async function route(req, res) {
     }
     if (req.method === "POST" && url.pathname === "/api/transfers/send") {
       const body = await readJsonBody(req);
-      if (typeof body.deviceId !== "string" || !Array.isArray(body.fileIds) || !body.fileIds.length || body.fileIds.length > 100) {
+      const deviceIds = [...new Set(Array.isArray(body.deviceIds) ? body.deviceIds : [body.deviceId])], fileIds = [...new Set(Array.isArray(body.fileIds) ? body.fileIds : [])];
+      if (!deviceIds.length || deviceIds.length > 20 || deviceIds.some((id) => typeof id !== "string") || !fileIds.length || fileIds.length > MAX_BATCH_FILES) {
         return jsonResponse(res, 400, { error: "Choose a device and at least one file" });
       }
-      const created = [];
-      for (const id of body.fileIds) {
-        const staged = stagedFiles.get(id);
-        if (!staged) return jsonResponse(res, 404, { error: "A selected file is no longer staged" });
-        created.push(await transfers.send({ deviceId: body.deviceId, stagedFile: staged }));
+      if (deviceIds.length * fileIds.length + transfers.active.size > MAX_BATCH_FILES) return jsonResponse(res, 429, { error: `DropSync can prepare ${MAX_BATCH_FILES} transfers at a time. Choose fewer files or devices.` });
+      const files = fileIds.map((id) => stagedFiles.get(id));
+      if (files.includes(undefined)) return jsonResponse(res, 404, { error: "A selected file is no longer staged" });
+      const created = [], errors = [];
+      for (const deviceId of deviceIds) {
+        const batch = files.length > 1 ? { id: crypto.randomUUID(), count: files.length, size: files.reduce((sum, file) => sum + file.size, 0) } : null;
+        try { for (const stagedFile of files) created.push(await transfers.send({ deviceId, stagedFile, batch })); }
+        catch (error) { errors.push({ deviceId, name: store.getTrustedDevice(deviceId)?.name || "Device", error: error.message }); }
       }
-      return jsonResponse(res, 202, { transfers: created });
+      if (!created.length) return jsonResponse(res, 409, { error: errors[0].error, errors });
+      return jsonResponse(res, 202, { transfers: created, errors });
     }
     const actionMatch = url.pathname.match(/^\/api\/transfers\/([0-9a-f-]{36})\/action$/i);
     if (req.method === "POST" && actionMatch) {
@@ -727,7 +865,7 @@ server.listen(PORT, HOST, () => {
   if (store.settings.discoveryEnabled) discovery.start();
   refreshManualPeers();
   process.parentPort?.postMessage({ type: "ready", port: serverPort });
-  process.parentPort?.postMessage({ type: "runtime-state", active: 0, keepRunning: store.settings.keepRunningInBackground, clipboardEnabled: store.settings.clipboardEnabled, keepAwake: store.settings.keepAwakeWhileSharing && store.settings.receivingEnabled });
+  process.parentPort?.postMessage({ type: "runtime-state", active: 0, keepRunning: store.settings.keepRunningInBackground, clipboardEnabled: store.settings.clipboardEnabled, language: store.settings.ui?.language || "System", keepAwake: store.settings.keepAwakeWhileSharing && store.settings.receivingEnabled });
   console.log(`DropSync is running at http://127.0.0.1:${serverPort}`);
   console.log(`Device: ${store.settings.deviceName} (${fingerprint(store.identity.signingPublicKey)})`);
 });

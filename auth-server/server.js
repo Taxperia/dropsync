@@ -52,7 +52,8 @@ async function hashPassword(password, salt = crypto.randomBytes(16)) {
 }
 
 async function verifyPassword(password, record) {
-  if (!record?.salt || !record?.hash) return false;
+  // Provider-only accounts take the same time as password accounts, so timing does not reveal them.
+  if (!record?.salt || !record?.hash) { await hashPassword(password, Buffer.alloc(16)); return false; }
   const candidate = await hashPassword(password, Buffer.from(record.salt, "base64url"));
   return safeEqual(candidate.hash, record.hash);
 }
@@ -255,12 +256,26 @@ function createAuthServer(overrides = {}) {
   }
 
   function rateLimit(req, bucket, limit = 12) {
-    const forwarded = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
+    // Only the last address is added by our own proxy; the client controls everything before it.
+    const forwarded = String(req.headers["x-forwarded-for"] || "").split(",").pop().trim();
     const address = (config.trustProxy && require("node:net").isIP(forwarded) ? forwarded : req.socket.remoteAddress) || "unknown";
     const key = `${bucket}:${address}`; const now = Date.now();
+    if (attempts.size > 10_000) for (const [id, times] of attempts) if (now - times.at(-1) >= 60_000) attempts.delete(id);
     const recent = (attempts.get(key) || []).filter((value) => now - value < 60_000);
     if (recent.length >= limit) throw Object.assign(new Error("Too many attempts. Try again in a minute."), { status: 429 });
     recent.push(now); attempts.set(key, recent);
+  }
+
+  // Slows down guessing one account from many addresses. Only wrong passwords count.
+  const accountFailures = new Map();
+  function assertAccountOpen(email) {
+    const recent = (accountFailures.get(digest(email)) || []).filter((value) => Date.now() - value < 15 * 60_000);
+    if (recent.length >= 20) throw Object.assign(new Error("Too many attempts. Try again in 15 minutes."), { status: 429 });
+  }
+  function recordAccountFailure(email) {
+    const now = Date.now(), key = digest(email);
+    if (accountFailures.size > 10_000) for (const [id, times] of accountFailures) if (now - times.at(-1) >= 15 * 60_000) accountFailures.delete(id);
+    accountFailures.set(key, [...(accountFailures.get(key) || []).filter((value) => now - value < 15 * 60_000), now]);
   }
 
   function cleanupFlows() {
@@ -372,9 +387,12 @@ function createAuthServer(overrides = {}) {
     if (req.method === "POST" && url.pathname === "/auth/v1/token" && url.searchParams.get("grant_type") === "password") {
       if (config.requireSso) throw Object.assign(new Error("Use your organization SSO account"), { status: 403 });
       requireClient(req, url); rateLimit(req, "password", 10);
-      const body = await readBody(req); const user = store.userByEmail(normalizeEmail(body.email));
+      const body = await readBody(req); const email = normalizeEmail(body.email); const user = store.userByEmail(email);
       const password = String(body.password || "");
-      const valid = user ? await verifyPassword(password, user.password) : (await hashPassword(password, Buffer.alloc(16, 0)), false);
+      if (password.length > 128) throw Object.assign(new Error("Invalid email or password"), { status: 401 });
+      assertAccountOpen(email);
+      const valid = await verifyPassword(password, user?.password);
+      if (!valid) recordAccountFailure(email); else accountFailures.delete(digest(email));
       if (!user || !valid) throw Object.assign(new Error("Invalid email or password"), { status: 401 });
       return json(req, res, 200, store.createSession(user));
     }

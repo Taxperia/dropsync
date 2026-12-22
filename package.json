@@ -1,6 +1,6 @@
 {
   "name": "dropsync",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "private": true,
   "description": "Local-first encrypted peer-to-peer file transfer",
   "type": "commonjs",
@@ -22,11 +22,13 @@
     "test": "node --test test/*.test.js",
     "test:android-protocol": "node scripts/test-android-protocol.js",
     "test:android-transfer": "node scripts/test-android-transfer.js",
+    "test:android-pairing": "node scripts/test-android-pairing.js",
     "test:android": "node scripts/smoke-android.js",
     "test:ui": "playwright test",
     "desktop": "electron .",
     "test:desktop": "node scripts/smoke-desktop.js",
     "dist:win": "electron-builder --win nsis --x64 --publish never",
+    "dist:auth": "node scripts/build-auth-packages.js",
     "dist:mac": "electron-builder --mac --publish never",
     "dist:linux": "electron-builder --linux --publish never",
     "release:manifest": "node scripts/sign-update.js"
@@ -37,7 +39,18 @@
   "license": "LicenseRef-DropSync-Noncommercial",
   "devDependencies": {
     "@playwright/test": "1.64.1",
-    "electron": "45.0.0",
+    "electron": "45.8.2",
     "electron-builder": "26.18.0"
+  },
+  "overrides": {
+    "tar": "^8.1.12",
+    "plist": "^6.0.1",
+    "app-builder-lib": {
+      "semver": "^7.8.6",
+      "minimatch": "^11.0.21"
+    },
+    "@electron/universal": {
+      "minimatch": "^11.0.21"
+    }
   }
 }

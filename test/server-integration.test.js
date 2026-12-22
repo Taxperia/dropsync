@@ -110,6 +110,16 @@ test("two services discover, pair, and transfer a file through the public API", 
 
   assert.equal((await fetch(`${baseB}/api/pairing/session`, { method: "POST" })).status, 403);
   const sessionB = await jsonFetch(`${baseB}/api/pairing/session`, { method: "POST", headers: { "X-DropSync-CSRF": manualTarget.csrfToken } });
+  const wrongCode = String((Number(sessionB.code) - 100000 + 1) % 900000 + 100000);
+  await assert.rejects(jsonFetch(`${baseA}/api/pair`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-DropSync-CSRF": discovered.a.csrfToken },
+    body: JSON.stringify({ deviceId: discovered.b.self.deviceId, code: wrongCode }),
+  }), /Pairing code is invalid/);
+  assert.equal((await fetch(`${baseB}/peer/pair`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })).status, 426);
+  assert.equal((await jsonFetch(`${baseB}/api/bootstrap`)).trustedDevices.length, 0);
+  const measured = await jsonFetch(`${baseA}/api/devices/${discovered.b.self.deviceId}/test`, { method: "POST", headers: { "X-DropSync-CSRF": discovered.a.csrfToken } });
+  assert.ok(measured.latencyMs > 0 && measured.slowestMs >= measured.latencyMs && measured.samples === 5);
   await jsonFetch(`${baseA}/api/pair`, {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-DropSync-CSRF": discovered.a.csrfToken },
@@ -142,6 +152,8 @@ test("two services discover, pair, and transfer a file through the public API", 
     const state = await jsonFetch(`${baseA}/api/transfers`);
     return state.transfers.find((item) => item.id === transferId && item.status === "completed");
   });
+  await waitFor(async () => (await jsonFetch(`${baseA}/api/bootstrap`)).stagedFiles.length === 0);
+  assert.equal(fs.existsSync(path.join(temp, "a", "staging", `${staged.id}.bin`)), false);
   const output = path.join(temp, "b", "downloads", "server-integration.bin");
   assert.deepEqual(fs.readFileSync(output), contents);
   const location = await jsonFetch(`${baseB}/api/received/${transferId}/location`);
@@ -165,4 +177,43 @@ test("two services discover, pair, and transfer a file through the public API", 
   const restarted = await waitFor(() => jsonFetch(`${baseA}/api/bootstrap`));
   assert.equal(restarted.transfers.find((item) => item.id === transferId).status, "completed");
   assert.equal(restarted.trustedDevices.some((item) => item.deviceId === discovered.b.self.deviceId), true);
+});
+
+test("a pairing code survives neither repeated guesses nor an impostor", { timeout: 25_000 }, async (t) => {
+  const { PairingExchange } = require("../src/pairing");
+  const { createIdentity, publicIdentity } = require("../src/security");
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "dropsync-guess-"));
+  const port = await freePort();
+  const child = launchServer(path.resolve(__dirname, ".."), port, temp, 47000 + crypto.randomInt(500), "guess target");
+  t.after(async () => { const done = new Promise((resolve) => child.once("exit", resolve)); child.kill("SIGTERM"); await done; fs.rmSync(temp, { recursive: true, force: true }); });
+  const base = `http://127.0.0.1:${port}`;
+  await waitFor(() => jsonFetch(`${base}/healthz`));
+  const { csrfToken } = await jsonFetch(`${base}/api/bootstrap`);
+  const host = (await jsonFetch(`${base}/peer/info`)).data;
+  const newCode = () => jsonFetch(`${base}/api/pairing/session`, { method: "POST", headers: { "X-DropSync-CSRF": csrfToken } });
+  const post = (step, body) => fetch(`${base}/peer/pair/${step}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const identity = publicIdentity(createIdentity());
+  const start = async (code) => {
+    const requestId = crypto.randomUUID();
+    const exchange = new PairingExchange({ role: "initiator", code, requestId, initiator: identity, responder: host });
+    const response = await post("start", { version: 2, requestId, identity, share: exchange.share.toString("base64url") });
+    return { requestId, exchange, response };
+  };
+
+  assert.equal((await start("123456")).response.status, 409);
+  const { code } = await newCode();
+  const wrong = code === "999999" ? "111111" : "999999";
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const { requestId, exchange, response } = await start(wrong);
+    const answer = await response.json();
+    assert.deepEqual(Object.keys(answer).sort(), ["confirmation", "share"]);
+    const keys = exchange.finish(Buffer.from(answer.share, "base64url"));
+    assert.notEqual(answer.confirmation, keys.confirmation.toString("base64url"));
+    const { sealWithKey } = require("../src/security");
+    assert.equal((await post("finish", { version: 2, requestId, ...sealWithKey(keys.initiatorKey, requestId, { name: "Impostor", deviceType: "desktop", port: 1 }) })).status, 401);
+  }
+  assert.equal((await post("start", { version: 2, requestId: crypto.randomUUID(), identity, share: Buffer.alloc(32).toString("base64url") })).status, 400);
+  assert.equal((await start(code)).response.status, 401);
+  assert.equal((await start(code)).response.status, 409);
+  assert.equal((await jsonFetch(`${base}/api/bootstrap`)).trustedDevices.length, 0);
 });

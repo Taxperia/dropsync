@@ -61,7 +61,7 @@ async function main() {
   try { result = await command(["shell", "am", "instrument", "-w", "-r", "-e", "address", `10.0.2.2:${port}`, "-e", "code", session.code, "com.dropsync.app.test/com.dropsync.app.ShareSmoke"], 150_000); }
   finally { clearInterval(approvalTimer); }
   console.log(result.trim()); assert.match(result, /INSTRUMENTATION_CODE: -1/);
-  assert.equal(approvalCount, 4);
+  assert.equal(approvalCount, 3); // two files shared together are one request
   for (const [name, size] of [["smoke-single.bin",600_003], ["smoke-multi-one.bin",31], ["smoke-multi-two.bin",0], ["smoke-single (1).bin",600_003]]) {
     const expected = Buffer.alloc(size); for (let i = 0; i < size; i++) expected[i] = (i * 31 + 7) & 255;
     assert.deepEqual(fs.readFileSync(path.join(temp, "downloads", name)), expected);
