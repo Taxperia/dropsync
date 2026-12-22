@@ -28,6 +28,7 @@
     "desktop": "electron .",
     "test:desktop": "node scripts/smoke-desktop.js",
     "dist:win": "electron-builder --win nsis --x64 --publish never",
+    "dist:auth": "node scripts/build-auth-packages.js",
     "dist:mac": "electron-builder --mac --publish never",
     "dist:linux": "electron-builder --linux --publish never",
     "release:manifest": "node scripts/sign-update.js"

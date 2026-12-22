@@ -73,14 +73,12 @@ class Store {
     const history = readJson(this.transfersPath, []);
     this.transfers = Array.isArray(history) ? history.filter((item) => item && typeof item.id === "string") : [];
     let interrupted = false;
+    this.cleanPartials();
     this.transfers = this.transfers.map((item) => {
-      if (!["connecting", "sending", "receiving", "paused", "awaiting-approval", "waiting-for-sender", "awaiting-acceptance", "scanning", "publishing", "retrying"].includes(item.status)) return item;
+      if (!["connecting", "sending", "receiving", "paused", "awaiting-approval", "waiting-for-sender", "awaiting-acceptance", "scanning", "publishing", "retrying", "queued"].includes(item.status)) return item;
       interrupted = true;
-      if (item.direction === "receive" && typeof item.partialPath === "string" && typeof item.receivingDirectory === "string"
-        && path.isAbsolute(item.partialPath) && path.dirname(path.resolve(item.partialPath)) === path.resolve(item.receivingDirectory)
-        && path.basename(item.partialPath) === `.dropsync-${this.identity.deviceId}-${item.id}.part`) {
-        try { fs.unlinkSync(item.partialPath); } catch (error) { if (error.code !== "ENOENT") item.cleanupError = "The interrupted private partial file could not be removed"; }
-      }
+      // A partial of the current protocol stays: the sender can continue it after this restart.
+      if (item.status !== "receiving" || !item.operationId) this.discardPartial(item);
       return { ...item, status: "failed", error: "Transfer interrupted by service restart. Select the file to retry.", updatedAt: new Date().toISOString() };
     });
     if (interrupted) atomicWriteJson(this.transfersPath, this.transfers);
@@ -193,6 +191,7 @@ class Store {
       pairedAt: new Date().toISOString(),
       address: device.address || null,
       port: device.port || null,
+      incoming: this.getTrustedDevice(device.deviceId)?.incoming || "default",
     };
     this.devices = [record, ...this.devices.filter((item) => item.deviceId !== record.deviceId)].slice(0, 200);
     atomicWriteJson(this.devicesPath, this.devices);
@@ -201,6 +200,16 @@ class Store {
 
   getTrustedDevice(deviceId) {
     return this.devices.find((item) => item.deviceId === deviceId) || null;
+  }
+
+  setIncomingRule(deviceId, incoming) {
+    if (!["default", "auto", "ask", "block"].includes(incoming)) throw Object.assign(new Error("Choose how to receive files from this device"), { statusCode: 400 });
+    const device = this.getTrustedDevice(deviceId);
+    if (!device) throw Object.assign(new Error("Device is not paired"), { statusCode: 404 });
+    if (incoming === "auto" && this.policy.settings.requireIncomingApproval === true) throw Object.assign(new Error("This setting is managed by your organization: requireIncomingApproval"), { statusCode: 403 });
+    device.incoming = incoming;
+    atomicWriteJson(this.devicesPath, this.devices);
+    return device;
   }
 
   rememberDeviceType(deviceId, deviceType) {
@@ -222,8 +231,29 @@ class Store {
     return this.devices.length !== before;
   }
 
+  ownsPartial(item) {
+    return item.direction === "receive" && typeof item.partialPath === "string" && typeof item.receivingDirectory === "string"
+      && path.isAbsolute(item.partialPath) && path.dirname(path.resolve(item.partialPath)) === path.resolve(item.receivingDirectory)
+      && path.basename(item.partialPath) === `.dropsync-${this.identity.deviceId}-${item.id}.part`;
+  }
+
+  discardPartial(item) {
+    if (this.ownsPartial(item)) {
+      try { fs.unlinkSync(item.partialPath); } catch (error) { if (error.code !== "ENOENT") item.cleanupError = "The interrupted private partial file could not be removed"; }
+    }
+    item.partialPath = null;
+  }
+
+  cleanPartials(maxAgeMs = 24 * 60 * 60_000) {
+    for (const item of this.transfers) {
+      if (item.partialPath && item.status !== "completed" && !(Date.now() - Date.parse(item.updatedAt) < maxAgeMs)) this.discardPartial(item);
+    }
+  }
+
   addTransfer(record) {
-    this.transfers = [record, ...this.transfers.filter((item) => item.id !== record.id)].slice(0, 500);
+    const next = [record, ...this.transfers.filter((item) => item.id !== record.id)];
+    for (const item of next.slice(500)) if (item.status !== "receiving") this.discardPartial(item);
+    this.transfers = next.slice(0, 500);
     atomicWriteJson(this.transfersPath, this.transfers);
   }
 
@@ -236,6 +266,7 @@ class Store {
 
   clearTransfers(status) {
     const before = this.transfers.length;
+    for (const item of this.transfers) if (item.status === status) this.discardPartial(item);
     this.transfers = this.transfers.filter((item) => item.status !== status);
     if (this.transfers.length !== before) atomicWriteJson(this.transfersPath, this.transfers);
     return before - this.transfers.length;
