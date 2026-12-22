@@ -30,6 +30,7 @@ import android.widget.Toast;
 public final class MainActivity extends Activity {
     private static final int FILE_CHOOSER_REQUEST = 42;
     private static final int RECEIVE_FOLDER_REQUEST = 43;
+    private static final int SEND_FOLDER_REQUEST = 45;
     private WebView webView;
     private ValueCallback<Uri[]> fileCallback;
     private boolean pickerActive;
@@ -51,7 +52,7 @@ public final class MainActivity extends Activity {
     private final ExecutorService imports = Executors.newSingleThreadExecutor();
     private final ExecutorService requests = Executors.newFixedThreadPool(3);
     private static final String ASSET_ORIGIN = "https://appassets.androidplatform.net";
-    private static final Set<String> ASSETS = new HashSet<>(Arrays.asList("index.html", "styles.css", "app.js", "runtime.js", "updates-ui.js", "project-info.js", "feature-settings.js", "workspace-features.js", "product.js", "auth.js", "auth-config.js", "welcome.html", "welcome.css", "welcome.js"));
+    private static final Set<String> ASSETS = new HashSet<>(Arrays.asList("index.html", "styles.css", "i18n.js", "qr.js", "app.js", "runtime.js", "updates-ui.js", "project-info.js", "feature-settings.js", "workspace-features.js", "product.js", "auth.js", "auth-config.js", "welcome.html", "welcome.css", "welcome.js"));
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -78,7 +79,7 @@ public final class MainActivity extends Activity {
         settings.setMediaPlaybackRequiresUserGesture(true);
         settings.setBuiltInZoomControls(false);
         settings.setDisplayZoomControls(false);
-        settings.setUserAgentString(settings.getUserAgentString() + " DropSyncAndroid/0.7.0");
+        settings.setUserAgentString(settings.getUserAgentString() + " DropSyncAndroid/" + BuildConfig.VERSION_NAME);
 
         peerService = DropSyncRuntime.peer(this); DropSyncRuntime.add(nativeChanged); DropSyncService.start(this);
         if (android.os.Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 44);
@@ -181,7 +182,7 @@ public final class MainActivity extends Activity {
     }
 
     private void submitImport(List<Uri> uris, String text) {
-        if (uris.size() > 100) { Toast.makeText(this, "Share up to 100 files at a time", Toast.LENGTH_LONG).show(); return; }
+        if (uris.size() > AndroidTransfers.MAX_FILES) { Toast.makeText(this, "Share up to 500 files at a time", Toast.LENGTH_LONG).show(); return; }
         if (uris.isEmpty() && (text == null || text.isEmpty())) return;
         for (Uri uri : uris) if (!"content".equals(uri.getScheme())) {
             Toast.makeText(this, "Choose files through an Android content provider", Toast.LENGTH_LONG).show(); return;
@@ -206,6 +207,19 @@ public final class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == com.google.zxing.integration.android.IntentIntegrator.REQUEST_CODE) {
+            pickerActive = false;
+            com.google.zxing.integration.android.IntentResult scanned = com.google.zxing.integration.android.IntentIntegrator.parseActivityResult(requestCode, resultCode, data);
+            if (scanned != null && scanned.getContents() != null && webView != null) webView.evaluateJavascript("window.pairFromScannedCode && window.pairFromScannedCode(" + JSONObject.quote(scanned.getContents()) + ")", null);
+            return;
+        }
+        if (requestCode == SEND_FOLDER_REQUEST) {
+            pickerActive = false;
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                Uri tree = data.getData(); peerService.beginImport(); imports.execute(() -> peerService.importFolder(tree));
+            }
+            return;
+        }
         if (requestCode == RECEIVE_FOLDER_REQUEST || requestCode == FILE_CHOOSER_REQUEST) pickerActive = false;
         if (requestCode == RECEIVE_FOLDER_REQUEST) {
             if (resultCode == RESULT_OK && data != null && data.getData() != null) {
@@ -272,6 +286,24 @@ public final class MainActivity extends Activity {
         @JavascriptInterface
         public boolean isNativeApp() {
             return true;
+        }
+        @JavascriptInterface
+        public boolean canScanCodes() { return getPackageManager().hasSystemFeature(android.content.pm.PackageManager.FEATURE_CAMERA_ANY); }
+        @JavascriptInterface
+        public void scanCode() {
+            runOnUiThread(() -> {
+                if (destroyed) return;
+                try { pickerActive = true; new com.google.zxing.integration.android.IntentIntegrator(MainActivity.this).setDesiredBarcodeFormats(com.google.zxing.integration.android.IntentIntegrator.QR_CODE).setBeepEnabled(false).setOrientationLocked(false).setPrompt("").initiateScan(); }
+                catch (RuntimeException error) { pickerActive = false; Toast.makeText(MainActivity.this, "The camera is not available", Toast.LENGTH_LONG).show(); }
+            });
+        }
+        @JavascriptInterface
+        public void chooseFolder() {
+            runOnUiThread(() -> {
+                if (destroyed) return;
+                try { pickerActive = true; startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), SEND_FOLDER_REQUEST); }
+                catch (RuntimeException error) { pickerActive = false; Toast.makeText(MainActivity.this, "No folder picker is available on this device", Toast.LENGTH_LONG).show(); }
+            });
         }
         @JavascriptInterface
         public boolean isTelevision() { return ((android.app.UiModeManager) getSystemService(UI_MODE_SERVICE)).getCurrentModeType() == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION; }

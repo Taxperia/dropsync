@@ -43,9 +43,28 @@ final class ProtocolCrypto {
     }
     static String hex(byte[] bytes) { StringBuilder result = new StringBuilder(); for (byte b : bytes) result.append(String.format(Locale.ROOT, "%02x", b & 255)); return result.toString(); }
     static String safeName(String value) {
-        String name = value.replaceAll("[\\x00-\\x1f\\x7f\\u202a-\\u202e\\u2066-\\u2069<>:\"/\\\\|?*]", "_").replaceAll("[. ]+$", "");
+        String name = trimName(value.replaceAll("[\\x00-\\x1f\\x7f\\u202a-\\u202e\\u2066-\\u2069<>:\"/\\\\|?*]", "_"));
+        if (name.length() > 180) {
+            int dot = name.lastIndexOf('.');
+            String extension = dot > 0 && name.length() - dot <= 20 ? name.substring(dot) : "", stem = name.substring(0, 180 - extension.length());
+            if (Character.isHighSurrogate(stem.charAt(stem.length() - 1))) stem = stem.substring(0, stem.length() - 1);
+            name = trimName(stem + extension);
+        }
         if (name.isEmpty()) return "Shared file";
-        name = name.substring(0, Math.min(180, name.length()));
         return name.matches("(?i)^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\\..*)?$") ? "_" + name : name;
+    }
+    private static String trimName(String value) { return value.replaceAll("[. ]+$", ""); }
+    /** "Photos/2026" becomes plain folder names, so a file always stays inside the receiving folder. */
+    static String safeFolder(String value) throws IOException {
+        if (value == null || value.isEmpty()) return "";
+        if (value.length() > 240) throw new IOException("The folder path is too long");
+        String[] parts = value.split("/", -1); StringBuilder result = new StringBuilder();
+        if (parts.length > 16) throw new IOException("Invalid folder path");
+        for (String part : parts) {
+            if (part.isEmpty() || part.equals(".") || part.equals("..")) throw new IOException("Invalid folder path");
+            if (result.length() > 0) result.append('/');
+            result.append(safeName(part).replaceAll("[{}]", "_"));
+        }
+        return result.toString();
     }
 }

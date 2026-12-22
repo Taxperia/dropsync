@@ -48,6 +48,8 @@
       preferences.language = event.target.value;
       localStorage.setItem("dropsync.preferences", JSON.stringify(preferences));
       window.DropSyncI18n.setLanguage(preferences.language);
+      // Notifications and the tray menu live outside this page and follow the saved setting.
+      if (realRuntimeActive || isNativeAndroid) apiRequest("/api/settings", { method: "PUT", body: { ui: { language: preferences.language } } }).catch((error) => toast("Setting was not saved", error.message, "error"));
     }
     if (setting === "Phone name") {
       preferences.phoneName = event.target.value.trim().slice(0, 48);

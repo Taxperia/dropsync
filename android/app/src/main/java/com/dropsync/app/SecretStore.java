@@ -47,6 +47,14 @@ final class SecretStore {
     static OutputStream encryptedOutput(File file) throws Exception {
         return new ChunkOutput(file, key());
     }
+    /** Continues a closed file that holds exactly `bytes` (whole chunks) of content. */
+    static OutputStream encryptedAppend(File file, long bytes) throws Exception {
+        long frames = bytes / CHUNK;
+        if (bytes <= 0 || bytes % CHUNK != 0 || file.length() != 4 + frames * (CHUNK + 32L) + 32) throw new IOException("Quarantine cannot be continued");
+        // The old end marker goes first; the new end is written when the file closes again.
+        try (RandomAccessFile end = new RandomAccessFile(file, "rw")) { end.setLength(file.length() - 32); }
+        return new ChunkOutput(file, key(), (int) frames);
+    }
     static InputStream encryptedInput(File file) throws Exception {
         return new ChunkInput(file, key());
     }
@@ -65,6 +73,7 @@ final class SecretStore {
     }
     private static final class ChunkOutput extends OutputStream {
         final DataOutputStream output; final javax.crypto.SecretKey secret; final byte[] buffer = new byte[CHUNK]; int used, counter; boolean closed;
+        ChunkOutput(File file, javax.crypto.SecretKey secret, int counter) throws Exception { this.secret = secret; this.counter = counter; output = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(file, true))); }
         ChunkOutput(File file, javax.crypto.SecretKey secret) throws Exception { this.secret = secret; output = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(file))); output.writeInt(MAGIC); }
         private void frame(int size) throws IOException {
             try { Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding"); cipher.init(Cipher.ENCRYPT_MODE, secret); cipher.updateAAD(chunkAad(counter++, size)); byte[] bytes = cipher.doFinal(buffer, 0, size); output.writeInt(size); output.write(cipher.getIV()); output.write(bytes); }

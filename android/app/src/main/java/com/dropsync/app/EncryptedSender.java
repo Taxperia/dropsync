@@ -28,7 +28,9 @@ import javax.crypto.spec.SecretKeySpec;
 /** DropSync transfer v2 streaming sender; no Android dependency. */
 final class EncryptedSender {
     static final int CHUNK_SIZE = 256 * 1024;
-    interface Progress { void update(long bytes); default void awaitingApproval(boolean waiting) { } default void remoteLimit(long bytesPerSecond) { } default void throttle(long wireBytes, long startedNanos) throws Exception { } }
+    interface Progress { void update(long bytes); default void awaitingApproval(boolean waiting) { } default void remoteLimit(long bytesPerSecond) { } default void throttle(long wireBytes, long startedNanos) throws Exception { } default void resumed(long offset) { } }
+    /** Optional parts of a transfer: the folder it belongs to, the files sent with it, and whether to start from zero. */
+    static final class Options { String folder = ""; JSONObject batch; boolean noResume; }
     interface TrustCheck { void verify() throws Exception; }
 
     static final class Control {
@@ -55,11 +57,11 @@ final class EncryptedSender {
     static void send(String host, int port, File file, String name, long size, String sha256,
                      String id, String senderId, String recipientId, String recipientExchangePem,
                      Ed25519PrivateKeyParameters signingKey, Control control, Progress progress) throws Exception {
-        send(host, port, file, name, size, sha256, id, id, senderId, recipientId, recipientExchangePem, signingKey, control, progress);
+        send(host, port, file, name, size, sha256, id, id, senderId, recipientId, recipientExchangePem, signingKey, control, progress, new Options());
     }
     static void send(String host, int port, File file, String name, long size, String sha256,
                      String id, String operationId, String senderId, String recipientId, String recipientExchangePem,
-                     Ed25519PrivateKeyParameters signingKey, Control control, Progress progress) throws Exception {
+                     Ed25519PrivateKeyParameters signingKey, Control control, Progress progress, Options options) throws Exception {
         if (!file.isFile() || file.length() != size) throw new IOException("Selected file is no longer available");
         SecureRandom random = new SecureRandom();
         X25519PrivateKeyParameters ephemeral = new X25519PrivateKeyParameters(random);
@@ -81,7 +83,10 @@ final class EncryptedSender {
         Cipher infoCipher = Cipher.getInstance("AES/GCM/NoPadding");
         infoCipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(key, "AES"), new GCMParameterSpec(128, infoNonce));
         infoCipher.updateAAD(("DropSync metadata v2\0" + id).getBytes(StandardCharsets.UTF_8));
-        byte[] sealedInfo = infoCipher.doFinal(new JSONObject().put("fileName", name).put("sha256", sha256).toString().getBytes(StandardCharsets.UTF_8));
+        JSONObject info = new JSONObject().put("fileName", name).put("sha256", sha256);
+        if (!options.folder.isEmpty()) info.put("folder", options.folder);
+        if (options.batch != null) info.put("batch", options.batch);
+        byte[] sealedInfo = infoCipher.doFinal(info.toString().getBytes(StandardCharsets.UTF_8));
         JSONObject fileInfo = new JSONObject().put("nonce", b64(infoNonce)).put("ciphertext", b64(java.util.Arrays.copyOf(sealedInfo, sealedInfo.length - 16)))
                 .put("tag", b64(java.util.Arrays.copyOfRange(sealedInfo, sealedInfo.length - 16, sealedInfo.length)));
         JSONObject meta = new JSONObject().put("version", 2).put("transferId", id).put("senderId", senderId)
@@ -91,22 +96,29 @@ final class EncryptedSender {
                 .put("ephemeralPublicKey", ephemeralPem).put("salt", b64(salt)).put("noncePrefix", b64(prefix));
         byte[] canonical = ProtocolJson.canonical(meta).getBytes(StandardCharsets.UTF_8);
         Ed25519Signer signer = new Ed25519Signer(); signer.init(true, signingKey); signer.update(canonical, 0, canonical.length);
-        long wireSize = size + ((size + CHUNK_SIZE - 1) / CHUNK_SIZE) * 24;
         JSONObject prepared = awaitApproval(host, port, meta, b64(signer.generateSignature()), control, progress);
         if ("completed".equals(prepared.optString("status"))) { verifyReceipt(prepared, key, meta, sha256); return; }
         progress.remoteLimit(Math.max(0, Math.min(1_048_576L, prepared.optLong("downloadLimitKBps"))) * 1024L);
         signer.init(true, signingKey); signer.update(canonical, 0, canonical.length);
-        try (Socket socket = new Socket(); InputStream input = new BufferedInputStream(new FileInputStream(file))) {
+        long offered = prepared.optLong("resumeOffset");
+        long resume = !options.noResume && offered > 0 && offered <= size && offered % CHUNK_SIZE == 0 ? offered : 0;
+        long wireSize = size - resume + ((size - resume + CHUNK_SIZE - 1) / CHUNK_SIZE) * 24;
+        try (Socket socket = new Socket(); FileInputStream source = new FileInputStream(file)) {
+            source.getChannel().position(resume);
+            InputStream input = new BufferedInputStream(source);
             control.attach(socket);
             socket.connect(new InetSocketAddress(host, port), 10_000);
             socket.setSoTimeout(180_000);
             OutputStream output = new BufferedOutputStream(socket.getOutputStream());
             String headers = "POST /peer/transfers HTTP/1.1\r\nHost: " + host + ":" + port
                     + "\r\nConnection: close\r\nContent-Type: application/vnd.dropsync.encrypted-stream\r\nContent-Length: " + wireSize
+                    + (resume > 0 ? "\r\nX-DropSync-Offset: " + resume : "")
                     + "\r\nX-DropSync-Meta: " + b64(meta.toString().getBytes(StandardCharsets.UTF_8))
                     + "\r\nX-DropSync-Signature: " + b64(signer.generateSignature()) + "\r\n\r\n";
             output.write(headers.getBytes(StandardCharsets.US_ASCII));
-            byte[] plain = new byte[CHUNK_SIZE]; long done = 0, wireDone = 0, started = System.nanoTime(); int counter = 0;
+            // The frame number is the position in the file, so a resumed part is bound to its place.
+            byte[] plain = new byte[CHUNK_SIZE]; long done = resume, wireDone = 0, started = System.nanoTime(); int counter = (int) (resume / CHUNK_SIZE);
+            if (resume > 0) { progress.resumed(resume); progress.update(resume); }
             while (done < size) {
                 control.checkpoint();
                 int length = (int) Math.min(CHUNK_SIZE, size - done), offset = 0;
@@ -156,15 +168,17 @@ final class EncryptedSender {
                     socket.getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII)); socket.getOutputStream().flush();
                     JSONObject response = readResponse(new BufferedInputStream(socket.getInputStream()));
                     if ("accepted".equals(response.optString("status")) || "completed".equals(response.optString("status"))) return response;
+                    // A busy receiver has already accepted; it only has no free place yet.
+                    if (response.optBoolean("busy")) deadline = System.currentTimeMillis() + 180_000;
                     if (!"pending".equals(response.optString("status")) || System.currentTimeMillis() > deadline) throw new IOException("Incoming request expired or was declined");
-                    progress.awaitingApproval(true);
+                    progress.awaitingApproval(!response.optBoolean("busy"));
                 }
                 Thread.sleep(800);
             }
         } finally { progress.awaitingApproval(false); }
     }
 
-    private static final class PeerHttpException extends IOException {
+    static final class PeerHttpException extends IOException {
         final int code;
         PeerHttpException(int code, String message) { super(message); this.code = code; }
     }

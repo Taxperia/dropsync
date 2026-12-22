@@ -574,7 +574,7 @@ $("#sendDeviceList").addEventListener("click", (e) => {
   d.setAttribute("aria-pressed", String(d.classList.toggle("is-selected")));
 });
 $("#chooseFiles").addEventListener("click", () => (realRuntimeActive || isNativeAndroid) ? $("#fileInput").click() : toast("File picker", "Start the local DropSync service to choose files", "info", 2400));
-$("#chooseFolder").addEventListener("click", () => (realRuntimeActive || isNativeAndroid) ? $("#folderInput").click() : toast("Folder picker", "Start the local DropSync service to choose a folder", "info", 2400));
+$("#chooseFolder").addEventListener("click", () => isNativeAndroid && window.DropSyncAndroid.chooseFolder ? window.DropSyncAndroid.chooseFolder() : (realRuntimeActive || isNativeAndroid) ? $("#folderInput").click() : toast("Folder picker", "Start the local DropSync service to choose a folder", "info", 2400));
 
 let nativePickedFiles = [];
 function nativeFileSize(bytes) {

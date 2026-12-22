@@ -112,8 +112,9 @@ else {
     smokeLog("app ready");
     delete process.env.DROPSYNC_VAULT_PASSPHRASE;
     // Same machine-local data directory as the CLI, so upgrading preserves history.
+    // Windows ignores case in these names: without SYSTEMROOT the service cannot open the network.
     service = utilityProcess.fork(path.join(__dirname, "service.js"), [], {
-      env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(DROPSYNC_|PATH$|Path$|SystemRoot$|WINDIR$|COMSPEC$|TEMP$|TMP$|HOME$|USERPROFILE$|LOCALAPPDATA$|APPDATA$|XDG_|LANG$|LC_|DBUS_SESSION_BUS_ADDRESS$)/.test(key))), DROPSYNC_PORT: String(port) }, stdio: "pipe", serviceName: "DropSync encrypted transfer service",
+      env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(DROPSYNC_|PATH$|Path$|SystemRoot$|WINDIR$|COMSPEC$|TEMP$|TMP$|HOME$|USERPROFILE$|LOCALAPPDATA$|APPDATA$|XDG_|LANG$|LC_|DBUS_SESSION_BUS_ADDRESS$)/i.test(key))), DROPSYNC_PORT: String(port) }, stdio: "pipe", serviceName: "DropSync encrypted transfer service",
     });
     let startupError = "";
     service.stdout?.on("data", (data) => smokeLog(data.toString()));
