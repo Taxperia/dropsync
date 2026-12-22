@@ -112,7 +112,15 @@ public final class DropSyncService extends Service {
     private String requestText(JSONObject item) {
         JSONObject batch = item.optJSONObject("batch"); String folder = item.optString("folder"), name = folder.isEmpty() ? item.optString("fileName") : folder.split("/")[0] + "/";
         long size = batch == null ? item.optLong("size") : batch.optLong("size");
-        return name + (batch == null ? "" : " · " + batch.optInt("count") + t(" files", " dosya")) + " · " + android.text.format.Formatter.formatFileSize(this, size);
+        return name + (batch == null ? "" : " · " + batch.optInt("count") + t(" files", " dosya")) + " · " + sizeText(size);
+    }
+
+    /** The same rounding as formatBytes in runtime.js, so the notification and the app show one number. */
+    private static String sizeText(long size) {
+        if (size < 1024) return size + " B";
+        double amount = size; int unit = -1;
+        do { amount /= 1024; unit++; } while (amount >= 1024 && unit < 3);
+        return String.format(java.util.Locale.ROOT, amount >= 10 ? "%.1f %s" : "%.2f %s", amount, new String[] { "KB", "MB", "GB", "TB" }[unit]);
     }
     private List<String> historyIds(JSONArray transfers) throws Exception { List<String> result = new ArrayList<>(); for (int i=0;i<transfers.length();i++) result.add(transfers.getJSONObject(i).getString("id")); return result; }
     @Override public void onDestroy() {

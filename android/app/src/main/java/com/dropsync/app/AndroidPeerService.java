@@ -72,6 +72,7 @@ final class AndroidPeerService {
     private final AndroidPreferences configuration;
     private final AndroidReceiver receiver;
     private final SecureRandom random = new SecureRandom();
+    private final Object announceLock = new Object();
     private final ScheduledExecutorService workers = Executors.newScheduledThreadPool(5);
     private final java.util.concurrent.ThreadPoolExecutor peerConnections = new java.util.concurrent.ThreadPoolExecutor(12, 12, 0, TimeUnit.SECONDS,
             new java.util.concurrent.ArrayBlockingQueue<>(16));
@@ -212,6 +213,8 @@ final class AndroidPeerService {
             }
             throw new Exception("Unsupported Android request");
         } catch (Exception error) {
+            // Without a message this is a programming error, not a condition the user can act on.
+            if (error.getMessage() == null) android.util.Log.w("DropSync", "Request failed", error);
             try { return new JSONObject().put("__error", error.getMessage() == null ? "Android peer request failed" : error.getMessage()).toString(); }
             catch (Exception ignored) { return "{\"__error\":\"Android peer request failed\"}"; }
         }
@@ -324,7 +327,7 @@ final class AndroidPeerService {
     }
 
     private JSONObject updateSettings(JSONObject patch) throws Exception {
-        JSONObject settings = configuration.update(patch); announceSafely(); notifyDevices();
+        JSONObject settings = configuration.update(patch); if (running) workers.execute(this::announceSafely); notifyDevices();
         if (patch.has("virusTotalEnabled") || patch.has("virusTotalUploadUnknown") || patch.has("virusTotalBlockUnknown")) NativeThreatScanner.reset();
         return new JSONObject().put("settings", settings);
     }
@@ -477,7 +480,8 @@ final class AndroidPeerService {
         try {
             MulticastSocket socket = discoverySocket;
             if (!running || socket == null || socket.isClosed() || !configuration.get().optBoolean("discoveryEnabled", true)) return;
-            synchronized (socket) {
+            // Not the socket itself: receive() holds that lock for as long as the network stays quiet.
+            synchronized (announceLock) {
                 byte[] payload = announcement().toString().getBytes(StandardCharsets.UTF_8);
                 boolean sent = false;
                 for (LanInterface entry : refreshDiscoveryInterfaces(socket)) {
@@ -618,7 +622,12 @@ final class AndroidPeerService {
         if (!code.matches("^[0-9]{6}$")) throw new Exception("Enter the six-digit pairing code");
         Peer peer = discovered.get(id);
         if (peer == null) throw new Exception("Device is no longer online");
-        String requestId = UUID.randomUUID().toString();
+        try { return pairOnce(peer, code); }
+        catch (EOFException error) { return pairOnce(peer, code); } // The answer was cut off. Start over with fresh values, once.
+    }
+
+    private JSONObject pairOnce(Peer peer, String code) throws Exception {
+        String id = peer.deviceId, requestId = UUID.randomUUID().toString();
         PairingExchange exchange = new PairingExchange(true, code, requestId, PairingExchange.identity(deviceId, signingPublicPem, exchangePublicPem),
                 PairingExchange.identity(peer.deviceId, peer.signingPublicKey, peer.exchangePublicKey), randomBytes(32));
         JSONObject answer;
@@ -968,7 +977,7 @@ final class AndroidPeerService {
 
     private static byte[] readExact(InputStream input, int length) throws IOException {
         byte[] result = new byte[length]; int offset = 0;
-        while (offset < length) { int count = input.read(result, offset, length - offset); if (count < 0) throw new EOFException(); offset += count; }
+        while (offset < length) { int count = input.read(result, offset, length - offset); if (count < 0) throw new EOFException("The connection closed early. Try again."); offset += count; }
         return result;
     }
 

@@ -4,7 +4,8 @@
 
 | Version | Status |
 | --- | --- |
-| 0.7.0 source on `main` | Active development; reports are welcome; runtime/platform validation remains pending |
+| 0.8.0 source on `main` and the 0.8.0 preview | Active development; reports are welcome; physical-device validation remains pending |
+| 0.7.0 preview | Superseded; sends the pairing code to the selected device, so update before pairing new devices |
 | 0.5.1 legacy preview assets | Archived evaluation builds; do not contain current protocol/security changes; no maintenance commitment |
 | Earlier versions | Unsupported |
 
